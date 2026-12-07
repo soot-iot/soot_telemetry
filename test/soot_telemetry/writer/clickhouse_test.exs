@@ -71,6 +71,7 @@ defmodule SootTelemetry.Writer.ClickHouseTest do
       body: <<1, 2, 3, 4>>,
       stream: :vibration,
       fingerprint: "abc123",
+      descriptor: SootTelemetry.Schema.Fingerprint.descriptor(Vibration),
       sequence_start: 0,
       sequence_end: 9,
       device_id: "device-fp",
@@ -174,17 +175,65 @@ defmodule SootTelemetry.Writer.ClickHouseTest do
       :ok
     end
 
-    test "forwards body bytes verbatim with INSERT … FORMAT statement" do
-      assert :ok = ClickHouse.write(batch(body: <<0, 1, 2, 3, 0xFF>>))
+    test "forwards body bytes verbatim behind a projecting INSERT" do
+      received_at = ~U[2026-04-27 12:00:00.123456Z]
+
+      assert :ok =
+               ClickHouse.write(batch(body: <<0, 1, 2, 3, 0xFF>>, received_at: received_at))
 
       [call] = StubCh.calls(:stub_ch_pool)
 
       assert call.statement ==
-               ~s|INSERT INTO "telemetry_vibration" FORMAT ArrowStream|
+               "INSERT INTO \"telemetry_vibration\" " <>
+                 "(`ts`, `device_id`, `axis_x`, `axis_y`, `axis_z`, `sequence`, `ingest_ts`, `tenant_id`) " <>
+                 "SELECT `ts`, `device_id`, `axis_x`, `axis_y`, `axis_z`, `sequence`, " <>
+                 "toDateTime64('2026-04-27 12:00:00.123456', 6, 'UTC'), 'acme' " <>
+                 "FROM input('`ts` DateTime64(6, \\'UTC\\'), `device_id` LowCardinality(String), " <>
+                 "`axis_x` Nullable(Float32), `axis_y` Nullable(Float32), `axis_z` Nullable(Float32), " <>
+                 "`sequence` Nullable(UInt64)') FORMAT ArrowStream"
 
       assert call.params == <<0, 1, 2, 3, 0xFF>>
       assert call.opts[:encode] == false
       assert call.opts[:command] == :insert
+    end
+
+    test "server-owned values are escaped and a missing tenant becomes NULL" do
+      assert :ok = ClickHouse.write(batch(tenant_id: "o'brien\\"))
+      assert :ok = ClickHouse.write(batch(tenant_id: nil))
+
+      [quoted, null] = StubCh.calls(:stub_ch_pool)
+      assert quoted.statement =~ ~S|, 'o\'brien\\' FROM input(|
+      assert null.statement =~ ", NULL FROM input("
+    end
+
+    test "accepts a descriptor with string keys and values (JSON round-trip)" do
+      descriptor =
+        Vibration
+        |> SootTelemetry.Schema.Fingerprint.descriptor()
+        |> Jason.encode!()
+        |> Jason.decode!()
+
+      at = ~U[2026-04-27 12:00:00.000000Z]
+      assert :ok = ClickHouse.write(batch(descriptor: descriptor, received_at: at))
+      assert :ok = ClickHouse.write(batch(received_at: at))
+
+      [from_json, from_atoms] = StubCh.calls(:stub_ch_pool)
+      assert from_json.statement == from_atoms.statement
+    end
+
+    test "refuses a batch without a usable descriptor" do
+      log =
+        capture_log(fn ->
+          assert {:error, :invalid_descriptor} = ClickHouse.write(batch(descriptor: %{}))
+
+          assert {:error, {:invalid_descriptor_field, _}} =
+                   ClickHouse.write(
+                     batch(descriptor: %{"fields" => [%{"name" => "x", "type" => "decimal"}]})
+                   )
+        end)
+
+      assert log =~ "reason=:invalid_descriptor"
+      assert StubCh.calls(:stub_ch_pool) == []
     end
 
     test "uses the StreamRow's clickhouse_table" do
@@ -193,7 +242,7 @@ defmodule SootTelemetry.Writer.ClickHouseTest do
 
       assert :ok = ClickHouse.write(batch(stream: :power))
       [call] = StubCh.calls(:stub_ch_pool)
-      assert call.statement =~ ~s|INSERT INTO "power_v2" FORMAT|
+      assert call.statement =~ ~s|INSERT INTO "power_v2" (|
     end
 
     test "respects configured format override" do

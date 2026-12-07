@@ -1,9 +1,17 @@
 defmodule SootTelemetry.Plug.Ingest do
+  @sequence_grace_window 16
+
   @moduledoc """
-  `POST /ingest/:stream_name` — telemetry batch endpoint.
+  `POST /ingest/<stream>` — telemetry batch endpoint.
 
-  Mount behind `AshPki.Plug.MTLS`:
+  Mount behind `AshPki.Plug.MTLS`, either with a path parameter named
+  `stream_name` or forwarded so the stream is the one remaining path
+  segment (what `mix soot_telemetry.install` generates):
 
+      # Phoenix router, inside a pipeline that runs AshPki.Plug.MTLS
+      forward "/ingest", SootTelemetry.Plug.Ingest
+
+      # Plug.Router
       forward "/ingest/:stream_name", to: Plug.Builder.compile([
         {AshPki.Plug.MTLS, [require_known_certificate: true]},
         SootTelemetry.Plug.Ingest
@@ -11,28 +19,54 @@ defmodule SootTelemetry.Plug.Ingest do
 
   ## Required headers
 
-    * `x-stream`              — must match the path's `stream_name`.
+    * `x-stream`              — the stream name; must equal the stream
+                                in the URL path.
     * `x-schema-fingerprint`  — must match the stream's active schema's
                                 fingerprint; otherwise the response is
                                 `409` with the expected fingerprint and
                                 a hint URL pointing the device at a
                                 contract-bundle re-fetch.
-    * `x-sequence-start`, `x-sequence-end` — monotonic integers; a
-                                regression beyond a small grace window
-                                yields `409`.
+    * `x-sequence-start`, `x-sequence-end` — non-negative integers,
+                                `end >= start`.
 
-  ## Rejection branches
+  ## What is and is not checked
 
+  The plug works on headers and the client certificate only. The body
+  is read (up to `:max_body_bytes`, default 16 MiB) and handed to the
+  configured `SootTelemetry.Writer` unopened: the plug does not check
+  that it is Arrow, that its columns match the schema, or that the
+  `x-sequence-*` headers agree with any sequence column inside it.
+  With `SootTelemetry.Writer.ClickHouse`, ClickHouse parses the body
+  and a malformed one comes back as `500 writer_error`.
+
+  Sequence handling is a regression guard, not de-duplication: a batch
+  is refused with `409` when its `x-sequence-start` is more than
+  #{@sequence_grace_window} below the highest `x-sequence-end` accepted so far for the same
+  (client certificate, stream). A batch re-sent inside that window is
+  accepted and inserted again. The high-water mark is keyed on the
+  certificate id, so it starts over when a device's certificate is
+  renewed, and it is read and updated without a lock.
+
+  ## Responses
+
+    * `204` — written; the per-(certificate, stream) `IngestSession`
+              counters are updated.
+    * `400` — required header missing or malformed, `x-stream` does not
+              match the path, or `x-sequence-end < x-sequence-start`.
     * `401` — no mTLS actor on the conn.
-    * `400` — required header missing or malformed.
     * `404` — unknown stream name.
+    * `405` — not a `POST`.
     * `409` — fingerprint mismatch *or* sequence regression.
+    * `413` — body larger than `:max_body_bytes`.
     * `423` — stream paused or retired.
-    * `429` — per-device or per-tenant rate-limit exhausted.
-    * `500` — writer error.
+    * `429` — per-device or per-tenant rate-limit exhausted
+              (`retry-after` set).
+    * `500` — writer error, or the stream has no active schema.
 
-  Successful inserts respond `204` (no body) and update the
-  per-(device, stream) `IngestSession` row.
+  ## Options
+
+    * `:max_body_bytes` — largest accepted body (default 16 MiB).
+    * rate-limit overrides — see `SootTelemetry.RateLimiter.take/3`.
   """
 
   @behaviour Plug
@@ -43,16 +77,14 @@ defmodule SootTelemetry.Plug.Ingest do
   alias SootTelemetry.{RateLimiter, Writer}
 
   @default_max_body_bytes 16 * 1024 * 1024
-  @sequence_grace_window 16
 
   @impl true
   def init(opts), do: opts
 
   @impl true
   def call(%Plug.Conn{method: "POST"} = conn, opts) do
-    stream_name = path_stream(conn) || header(conn, "x-stream")
-
     with {:ok, %Actor{} = actor} <- fetch_actor(conn),
+         {:ok, stream_name} <- stream_name(conn),
          {:ok, stream_atom} <- resolve_stream_name(stream_name),
          {:ok, stream} <- load_stream(stream_atom),
          :ok <- ensure_active(stream),
@@ -75,7 +107,22 @@ defmodule SootTelemetry.Plug.Ingest do
 
   # ─── lookups ────────────────────────────────────────────────────────────
 
+  # The stream comes from the URL — a `stream_name` path parameter, or
+  # the single path segment left after a `forward "/ingest"` — and the
+  # `x-stream` header has to agree with it. Mounted at a fixed path with
+  # neither, the header alone names the stream.
+  defp stream_name(conn) do
+    case {path_stream(conn), header(conn, "x-stream")} do
+      {nil, nil} -> {:error, :missing_stream_name}
+      {nil, from_header} -> {:ok, from_header}
+      {_from_path, nil} -> {:error, {:missing_header, "x-stream"}}
+      {name, name} -> {:ok, name}
+      {from_path, from_header} -> {:error, {:stream_mismatch, from_path, from_header}}
+    end
+  end
+
   defp path_stream(%Plug.Conn{path_params: %{"stream_name" => name}}), do: name
+  defp path_stream(%Plug.Conn{path_info: [name]}), do: name
   defp path_stream(_), do: nil
 
   defp header(conn, name) do
@@ -87,8 +134,6 @@ defmodule SootTelemetry.Plug.Ingest do
 
   defp fetch_actor(%Plug.Conn{assigns: %{ash_pki_actor: %Actor{} = actor}}), do: {:ok, actor}
   defp fetch_actor(_), do: {:error, :missing_mtls_actor}
-
-  defp resolve_stream_name(nil), do: {:error, :missing_stream_name}
 
   defp resolve_stream_name(name) when is_binary(name) do
     {:ok, String.to_existing_atom(name)}
@@ -200,6 +245,7 @@ defmodule SootTelemetry.Plug.Ingest do
            body: body,
            stream: stream.name,
            fingerprint: schema.fingerprint,
+           descriptor: schema.descriptor,
            sequence_start: seq_start,
            sequence_end: seq_end,
            device_id: actor.fingerprint,
@@ -267,6 +313,9 @@ defmodule SootTelemetry.Plug.Ingest do
   defp response_for(:method_not_allowed), do: {405, "method_not_allowed", [], %{}}
   defp response_for(:missing_mtls_actor), do: {401, "mtls_required", [], %{}}
   defp response_for(:missing_stream_name), do: {400, "missing_stream_name", [], %{}}
+
+  defp response_for({:stream_mismatch, from_path, from_header}),
+    do: {400, "stream_mismatch", [], %{path: from_path, header: from_header}}
 
   defp response_for({:unknown_stream, name}),
     do: {404, "unknown_stream", [], %{stream: to_string(name)}}

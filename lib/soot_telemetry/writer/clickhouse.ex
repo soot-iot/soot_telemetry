@@ -1,20 +1,21 @@
 defmodule SootTelemetry.Writer.ClickHouse do
   @moduledoc """
-  Pass-through ClickHouse writer for telemetry batches.
+  ClickHouse writer for telemetry batches.
 
   The body bytes the ingest plug received from the device are forwarded
-  verbatim to ClickHouse with `INSERT INTO <table> FORMAT <format>`.
-  No decoding, no row projection, no batching beyond what the device
-  already sent in the request body — one ingest request produces one
-  INSERT.
+  to ClickHouse without being decoded in Elixir: one ingest request is
+  one `INSERT`. The statement in front of the body reads it through
+  ClickHouse's `input()` table function, restricted to the columns a
+  device may supply, and adds the `server_set` columns (`tenant_id`,
+  `ingest_ts`) from the batch metadata. See
+  `SootTelemetry.ClickHouse.Insert` for the statement and what it means
+  for columns a device should not have sent.
 
-  This is the v0.2 writer described in `SPEC-2.md` §5.1. The library's
-  application-env default is `SootTelemetry.Writer.Noop` so the
-  soot_telemetry test suite can run with zero infra, but every consumer
-  project gets `config :soot_telemetry, :writer,
+  The library's application-env default is `SootTelemetry.Writer.Noop`
+  so the soot_telemetry test suite can run with zero infra, but every
+  consumer project gets `config :soot_telemetry, :writer,
   SootTelemetry.Writer.ClickHouse` written into `config/config.exs` by
-  `mix soot_telemetry.install` — Postgres + ClickHouse are mandatory
-  for any soot deployment, including dev.
+  `mix soot_telemetry.install`.
 
   ## Configuration
 
@@ -29,10 +30,11 @@ defmodule SootTelemetry.Writer.ClickHouse do
         format: "ArrowStream",
         timeout: 30_000
 
-  All keys except `:format` (and the internal pool name) are forwarded
-  to `Ch.start_link/1`. `:format` is the ClickHouse input format used
-  in the INSERT statement; it defaults to `"ArrowStream"` because the
-  ingest endpoint expects Arrow IPC stream framing.
+  All keys except `:format` are forwarded to `Ch.start_link/1`
+  (`:name` doubles as the pool name the writer queries). `:format` is
+  the ClickHouse input format named in the INSERT statement; it
+  defaults to `"ArrowStream"` because devices upload Arrow IPC stream
+  batches.
 
   As an alternative to setting `:scheme` / `:hostname` / `:port`
   individually, the top-level `:clickhouse_url` key is honoured:
@@ -59,6 +61,8 @@ defmodule SootTelemetry.Writer.ClickHouse do
   @behaviour SootTelemetry.Writer
 
   require Logger
+
+  alias SootTelemetry.ClickHouse.Insert
 
   @default_format "ArrowStream"
   @default_pool_size 4
@@ -90,25 +94,24 @@ defmodule SootTelemetry.Writer.ClickHouse do
 
   @impl true
   def write(%{body: body, stream: stream_name} = batch) do
-    case resolve_table(stream_name) do
-      {:ok, table} ->
-        format = configured_format()
-        statement = "INSERT INTO #{quote_table(table)} FORMAT #{format}"
+    format = configured_format()
 
-        case ch_module().query(pool_name(), statement, body, encode: false, command: :insert) do
-          {:ok, _result} ->
-            :ok
+    with {:ok, table} <- resolve_table(stream_name),
+         {:ok, statement} <- statement(table, batch, format) do
+      case ch_module().query(pool_name(), statement, body, encode: false, command: :insert) do
+        {:ok, _result} ->
+          :ok
 
-          {:error, reason} ->
-            log_failure(stream_name, table, format, body, batch, reason)
-            {:error, {:clickhouse_insert_failed, reason}}
-        end
-
+        {:error, reason} ->
+          log_failure(stream_name, table, format, body, batch, reason)
+          {:error, {:clickhouse_insert_failed, reason}}
+      end
+    else
       {:error, reason} ->
         log_failure(
           stream_name,
           default_table_or_unknown(stream_name),
-          configured_format(),
+          format,
           body,
           batch,
           reason
@@ -116,6 +119,15 @@ defmodule SootTelemetry.Writer.ClickHouse do
 
         {:error, reason}
     end
+  end
+
+  defp statement(table, batch, format) do
+    Insert.statement(
+      quote_table(table),
+      Map.get(batch, :descriptor),
+      Map.take(batch, [:tenant_id, :received_at]),
+      format
+    )
   end
 
   @doc "The registered name of the connection pool."

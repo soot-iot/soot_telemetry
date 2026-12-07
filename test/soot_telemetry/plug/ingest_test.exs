@@ -121,6 +121,64 @@ defmodule SootTelemetry.Plug.IngestTest do
       assert Jason.decode!(conn.resp_body)["error"] == "unknown_stream"
     end
 
+    test "x-stream that disagrees with the path → 400 stream_mismatch", ctx do
+      headers = [
+        {"x-stream", "power"}
+        | Enum.reject(valid_headers(ctx.schema), fn {k, _} -> k == "x-stream" end)
+      ]
+
+      conn = request(ctx.actor, :vibration, "x", headers)
+
+      assert conn.status == 400
+
+      assert %{"error" => "stream_mismatch", "path" => "vibration", "header" => "power"} =
+               Jason.decode!(conn.resp_body)
+    end
+
+    test "missing x-stream → 400 when the path names the stream", ctx do
+      headers = Enum.reject(valid_headers(ctx.schema), fn {k, _} -> k == "x-stream" end)
+      conn = request(ctx.actor, :vibration, "x", headers)
+
+      assert conn.status == 400
+
+      assert %{"error" => "missing_header", "header" => "x-stream"} =
+               Jason.decode!(conn.resp_body)
+    end
+
+    test "forwarded mount: the remaining path segment is the stream", ctx do
+      forwarded = fn path, headers ->
+        conn(:post, path, "x")
+        |> assign(:ash_pki_actor, ctx.actor)
+        |> apply_headers(headers)
+        |> Ingest.call(Ingest.init([]))
+      end
+
+      assert forwarded.("/vibration", valid_headers(ctx.schema)).status == 204
+
+      mismatch = [
+        {"x-stream", "power"}
+        | Enum.reject(valid_headers(ctx.schema), fn {k, _} -> k == "x-stream" end)
+      ]
+
+      assert forwarded.("/vibration", mismatch).status == 400
+    end
+
+    test "mounted at a fixed path, x-stream alone names the stream", ctx do
+      call = fn headers ->
+        conn(:post, "/", "x")
+        |> assign(:ash_pki_actor, ctx.actor)
+        |> apply_headers(headers)
+        |> Ingest.call(Ingest.init([]))
+      end
+
+      assert call.(valid_headers(ctx.schema)).status == 204
+
+      no_stream = Enum.reject(valid_headers(ctx.schema), fn {k, _} -> k == "x-stream" end)
+      conn = call.(no_stream)
+      assert conn.status == 400
+      assert Jason.decode!(conn.resp_body)["error"] == "missing_stream_name"
+    end
+
     test "missing fingerprint header → 400", ctx do
       headers =
         Enum.reject(valid_headers(ctx.schema), fn {k, _} -> k == "x-schema-fingerprint" end)

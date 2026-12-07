@@ -24,6 +24,7 @@ defmodule SootTelemetry.WriterTest do
                  body: <<>>,
                  stream: :vibration,
                  fingerprint: "00",
+                 descriptor: %{},
                  sequence_start: 0,
                  sequence_end: 0,
                  device_id: nil,

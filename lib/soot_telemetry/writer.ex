@@ -8,18 +8,25 @@ defmodule SootTelemetry.Writer do
   has `mix soot_telemetry.install` write
   `config :soot_telemetry, :writer, SootTelemetry.Writer.ClickHouse`
   into `config/config.exs`, which forwards Arrow batches to ClickHouse
-  over the `ch` driver. Postgres + ClickHouse are mandatory for any
-  soot deployment, including dev.
+  over the `ch` driver.
 
   The writer is invoked *after* the ingest plug has validated headers,
   fingerprint, sequence, rate limits, and authorization. It is not
   responsible for any of those concerns.
+
+  `:body` is the request body exactly as the device sent it; the plug
+  does not decode or validate it. `:descriptor` is the stored schema
+  descriptor (`SootTelemetry.Schema.descriptor`) the fingerprint was
+  matched against. `:device_id` is the client certificate's
+  fingerprint and `:tenant_id` the tenant slug from its SAN — both
+  come from the mTLS actor, never from the body.
   """
 
   @type batch :: %{
           required(:body) => binary(),
           required(:stream) => atom(),
           required(:fingerprint) => String.t(),
+          required(:descriptor) => map(),
           required(:sequence_start) => non_neg_integer(),
           required(:sequence_end) => non_neg_integer(),
           required(:device_id) => String.t() | nil,
