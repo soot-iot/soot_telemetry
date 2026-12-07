@@ -17,8 +17,8 @@ defmodule Mix.Tasks.SootTelemetry.Migrate do
   It is safe to run any number of times: every statement is derived from
   what the table looks like now, and nothing is run for a table that
   already matches. A change it cannot make by adding (a removed or
-  retyped column, another `order_by` or engine) is reported, that
-  stream is left alone, and the task exits non-zero.
+  retyped column, another `order_by`) is reported, that stream is left
+  alone, and the task exits non-zero.
 
   See `SootTelemetry.ClickHouse.Migrator` for the rules and for running
   the same thing from a release.

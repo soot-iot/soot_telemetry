@@ -26,14 +26,16 @@ defmodule SootTelemetry.ClickHouse.Migrator do
   does nothing, and it does not matter how the table got to where it is.
 
   What cannot be done by adding is not attempted. A column that was
-  removed from the declaration or changed type, a different `order_by`
-  or a different engine make the stream's result
+  removed from the declaration or changed type, or a different
+  `order_by`, make the stream's result
   `{:error, {:incompatible, reasons}}`; none of its statements run, the
   other streams are still migrated, and `migrate/2` returns `{:error,
   results}`. Resolve those by hand (ClickHouse cannot change a sorting
   key in place; a new table and a backfill is the usual way), then run
-  it again. `partition_by` and `settings` of an existing table are not
-  compared.
+  it again. The engine, `partition_by` and `settings` of an existing
+  table are not compared: ClickHouse rewrites them (a managed service
+  substitutes its own engine, expressions are stored normalised), and
+  none of them can be changed in place anyway.
 
   ## Where it runs
 
@@ -117,9 +119,6 @@ defmodule SootTelemetry.ClickHouse.Migrator do
   defp describe({:order_by, existing, wanted}),
     do: "the table is ordered by (#{existing}) and the declaration by (#{wanted})"
 
-  defp describe({:engine, existing, wanted}),
-    do: "the table engine is #{existing} and the declaration says #{wanted}"
-
   # ─── one stream ────────────────────────────────────────────────────────
 
   defp migrate_stream(conn, module, opts) do
@@ -171,20 +170,13 @@ defmodule SootTelemetry.ClickHouse.Migrator do
   end
 
   defp compatible(module, existing) do
-    config = Info.clickhouse(module)
-    wanted_order = Enum.map_join(config.order_by, ", ", &Atom.to_string/1)
-    wanted_engine = (config.engine || "MergeTree") |> String.split("(") |> hd() |> String.trim()
+    wanted = Enum.map_join(Info.clickhouse(module).order_by, ", ", &Atom.to_string/1)
 
-    reasons =
-      Enum.reject(
-        [
-          existing.sorting_key != wanted_order && {:order_by, existing.sorting_key, wanted_order},
-          existing.engine != wanted_engine && {:engine, existing.engine, wanted_engine}
-        ],
-        &(&1 == false)
-      )
-
-    if reasons == [], do: :ok, else: {:error, {:incompatible, reasons}}
+    if existing.sorting_key == wanted do
+      :ok
+    else
+      {:error, {:incompatible, [{:order_by, existing.sorting_key, wanted}]}}
+    end
   end
 
   # ClickHouse stores the TTL expression in its own spelling
@@ -227,7 +219,7 @@ defmodule SootTelemetry.ClickHouse.Migrator do
     with {:ok, tables} <-
            query(
              conn,
-             "SELECT engine, sorting_key, create_table_query FROM system.tables " <>
+             "SELECT sorting_key, create_table_query FROM system.tables " <>
                "WHERE #{in_database} AND name = {table:String}",
              params
            ),
@@ -242,10 +234,9 @@ defmodule SootTelemetry.ClickHouse.Migrator do
         [] ->
           {:ok, nil}
 
-        [[engine, sorting_key, create_query]] ->
+        [[sorting_key, create_query]] ->
           {:ok,
            %{
-             engine: engine,
              sorting_key: sorting_key,
              ttl: table_ttl(create_query),
              columns: Enum.map(columns, fn [name, type] -> {name, type} end)

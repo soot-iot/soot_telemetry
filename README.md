@@ -128,10 +128,10 @@ Three steps, in this order on every deploy:
    (`ALTER TABLE … ADD COLUMN IF NOT EXISTS`) or updates the TTL
    (`MODIFY TTL` / `REMOVE TTL`). It is derived from the live table, so
    running it again does nothing. Changes that adding cannot make — a
-   removed or retyped column, a different `order_by` or engine — are
-   reported per stream and left for you; that stream is not touched and
-   the task exits non-zero. `partition_by` and `settings` of an existing
-   table are not compared.
+   removed or retyped column, a different `order_by` — are reported per
+   stream and left for you; that stream is not touched and the task
+   exits non-zero. The engine, `partition_by` and `settings` of an
+   existing table are not compared.
 
 3. **Register at boot**: put `SootTelemetry.Registry` in your
    supervision tree after the Repo.
@@ -381,8 +381,11 @@ docker run -d --rm --name soot-telemetry-ch -p 127.0.0.1:8123:8123 \
 mix test
 ```
 
-`test/soot_telemetry/writer/clickhouse_local_test.exs` needs that
-ClickHouse (`SOOT_TELEMETRY_TEST_CLICKHOUSE_URL` overrides
+The writer, migrator and `mix soot_telemetry.migrate` tests
+(`test/soot_telemetry/writer/clickhouse_local_test.exs`,
+`clickhouse/migrator_test.exs`, `mix_tasks_test.exs`) need that
+ClickHouse, with a user allowed to create databases
+(`SOOT_TELEMETRY_TEST_CLICKHOUSE_URL` overrides
 `http://localhost:8123`); everything else runs without infrastructure.
 Request bodies in the tests are built with the same `arrow` library
 devices encode with (`test/support/arrow_body.ex`).

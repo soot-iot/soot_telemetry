@@ -111,7 +111,8 @@ defmodule SootTelemetry.Plug.Ingest do
     * `:device_assign` — the `conn.assigns` key holding the
       authenticated device (default `:soot_core_device`).
     * `:max_body_bytes` — largest accepted body (default 16 MiB).
-    * `:max_rows` — most rows in one body (default 1,000,000).
+    * `:max_rows` — most rows one record batch in the body may declare
+      (default 1,000,000).
     * `:claim_lease_ms` — how long one upload may hold the (device,
       stream) pair while its rows are being written (default 60 s);
       keep it above the writer's timeout.
