@@ -110,7 +110,14 @@ defmodule SootTelemetry.Resource.StreamRow.Transformers.Inject do
            Builder.add_new_action(dsl_state, :update, :update,
              primary?: true,
              require_atomic?: false,
-             accept: [:current_schema_id, :clickhouse_table, :retention, :partitioning]
+             accept: [
+               :module,
+               :tenant_scope,
+               :current_schema_id,
+               :clickhouse_table,
+               :retention,
+               :partitioning
+             ]
            ),
          {:ok, dsl_state} <-
            Builder.add_new_action(dsl_state, :update, :pause,

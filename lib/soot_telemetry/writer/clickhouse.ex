@@ -2,14 +2,16 @@ defmodule SootTelemetry.Writer.ClickHouse do
   @moduledoc """
   ClickHouse writer for telemetry batches.
 
-  The body bytes the ingest plug received from the device are forwarded
-  to ClickHouse without being decoded in Elixir: one ingest request is
-  one `INSERT`. The statement in front of the body reads it through
-  ClickHouse's `input()` table function, restricted to the columns a
-  device may supply, and adds the `server_set` columns (`tenant_id`,
-  `ingest_ts`) from the batch metadata. See
-  `SootTelemetry.ClickHouse.Insert` for the statement and what it means
-  for columns a device should not have sent.
+  The Arrow body the ingest plug validated is sent to ClickHouse as it
+  is: one accepted batch is one `INSERT`. The statement in front of the
+  body reads it through ClickHouse's `input()` table function,
+  restricted to the columns a device may supply, and adds the
+  `server_set` columns (`tenant_id`, `device_id`, `ingest_ts`) from the
+  batch metadata. See `SootTelemetry.ClickHouse.Insert` for the
+  statement.
+
+  The tables are created and altered by
+  `SootTelemetry.ClickHouse.Migrator` (`mix soot_telemetry.migrate`).
 
   The library's application-env default is `SootTelemetry.Writer.Noop`
   so the soot_telemetry test suite can run with zero infra, but every
@@ -77,11 +79,11 @@ defmodule SootTelemetry.Writer.ClickHouse do
   """
   @spec child_spec(keyword()) :: Supervisor.child_spec()
   def child_spec(opts) do
-    runtime_opts = Keyword.merge(runtime_config(), opts)
-    {ch_opts, _writer_opts} = split_opts(runtime_opts)
-    ch_opts = apply_clickhouse_url(ch_opts)
-    ch_opts = Keyword.put_new(ch_opts, :name, pool_name())
-    ch_opts = Keyword.put_new(ch_opts, :pool_size, @default_pool_size)
+    ch_opts =
+      opts
+      |> connection_options()
+      |> Keyword.put_new(:name, pool_name())
+      |> Keyword.put_new(:pool_size, @default_pool_size)
 
     %{
       id: __MODULE__,
@@ -90,6 +92,20 @@ defmodule SootTelemetry.Writer.ClickHouse do
       restart: :permanent,
       shutdown: 5_000
     }
+  end
+
+  @doc """
+  The `Ch.start_link/1` options for the configured ClickHouse: this
+  module's config with `:clickhouse_url` folded in, without the pool
+  name. `SootTelemetry.ClickHouse.Migrator` connects with them.
+  """
+  @spec connection_options(keyword()) :: keyword()
+  def connection_options(overrides \\ []) do
+    {ch_opts, _writer_opts} = split_opts(Keyword.merge(runtime_config(), overrides))
+
+    ch_opts
+    |> apply_clickhouse_url()
+    |> then(&if(overrides[:name], do: &1, else: Keyword.delete(&1, :name)))
   end
 
   @impl true

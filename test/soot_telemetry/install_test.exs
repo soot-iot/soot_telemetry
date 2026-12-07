@@ -8,7 +8,7 @@ defmodule Mix.Tasks.SootTelemetry.InstallTest do
   # the suite. Snapshot the relevant `:soot_telemetry` keys before each
   # test and restore them on exit so unrelated tests (e.g. Plug.Ingest
   # ones that should run with the Writer.Noop default) aren't poisoned.
-  @leaked_keys [:writer, :clickhouse_url]
+  @leaked_keys [:writer, :clickhouse_url, :streams]
 
   setup do
     snapshot =
@@ -58,6 +58,108 @@ defmodule Mix.Tasks.SootTelemetry.InstallTest do
         """
       }
     )
+  end
+
+  describe "streams registered at boot" do
+    test "lists the generated modules under :soot_telemetry, :streams" do
+      result =
+        project_with_router()
+        |> Igniter.compose_task("soot_telemetry.install", [])
+
+      config =
+        result.rewrite |> Rewrite.source!("config/config.exs") |> Rewrite.Source.get(:content)
+
+      assert config =~ "streams: [Test.Telemetry.Cpu, Test.Telemetry.Memory, Test.Telemetry.Disk]"
+    end
+
+    test "--example adds the example stream to the list" do
+      result =
+        project_with_router()
+        |> Igniter.compose_task("soot_telemetry.install", ["--example"])
+
+      config =
+        result.rewrite |> Rewrite.source!("config/config.exs") |> Rewrite.Source.get(:content)
+
+      assert config =~ "Test.Telemetry.OutdoorTemperature"
+    end
+
+    test "keeps streams the operator already listed" do
+      result =
+        test_project(
+          files: %{
+            "config/config.exs" => """
+            import Config
+            config :soot_telemetry, streams: [Test.Telemetry.Mine, Test.Telemetry.Cpu]
+            """
+          }
+        )
+        |> Igniter.compose_task("soot_telemetry.install", [])
+
+      config =
+        result.rewrite |> Rewrite.source!("config/config.exs") |> Rewrite.Source.get(:content)
+
+      assert config =~
+               "streams: [Test.Telemetry.Mine, Test.Telemetry.Cpu, Test.Telemetry.Memory, Test.Telemetry.Disk]"
+    end
+
+    test "adds SootTelemetry.Registry to the supervision tree, after the Repo" do
+      result =
+        test_project(
+          files: %{
+            "lib/test/application.ex" => """
+            defmodule Test.Application do
+              use Application
+
+              @impl true
+              def start(_type, _args) do
+                children = [
+                  Test.Repo,
+                  TestWeb.Endpoint
+                ]
+
+                Supervisor.start_link(children, strategy: :one_for_one, name: Test.Supervisor)
+              end
+            end
+            """,
+            "mix.exs" => """
+            defmodule Test.MixProject do
+              use Mix.Project
+
+              def project do
+                [app: :test, version: "0.1.0", deps: []]
+              end
+
+              def application do
+                [mod: {Test.Application, []}]
+              end
+            end
+            """
+          }
+        )
+        |> Igniter.compose_task("soot_telemetry.install", [])
+
+      app =
+        result.rewrite
+        |> Rewrite.source!("lib/test/application.ex")
+        |> Rewrite.Source.get(:content)
+
+      assert app =~ ~r/Test\.Repo,\s+SootTelemetry\.Registry,\s+TestWeb\.Endpoint/
+    end
+
+    test "running twice adds the child once" do
+      result =
+        project_with_router()
+        |> Igniter.compose_task("soot_telemetry.install", [])
+        |> apply_igniter!()
+        |> Igniter.compose_task("soot_telemetry.install", [])
+
+      app =
+        result.rewrite
+        |> Rewrite.source!("lib/test/application.ex")
+        |> Rewrite.Source.get(:content)
+
+      assert length(String.split(app, "SootTelemetry.Registry")) == 2
+    end
   end
 
   describe "info/2" do
@@ -238,15 +340,13 @@ defmodule Mix.Tasks.SootTelemetry.InstallTest do
       assert Enum.any?(igniter.notices, &(&1 =~ "soot_telemetry installed"))
     end
 
-    test "notice mentions the gen_migrations followup" do
+    test "notice mentions the migrate and gen_migrations followups" do
       igniter =
         project_with_router()
         |> Igniter.compose_task("soot_telemetry.install", [])
 
-      assert Enum.any?(
-               igniter.notices,
-               &(&1 =~ "soot_telemetry.gen_migrations")
-             )
+      assert Enum.any?(igniter.notices, &(&1 =~ "mix soot_telemetry.migrate"))
+      assert Enum.any?(igniter.notices, &(&1 =~ "soot_telemetry.gen_migrations"))
     end
 
     test "notice mentions the ClickHouse writer is wired" do

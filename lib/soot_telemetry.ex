@@ -21,7 +21,25 @@ defmodule SootTelemetry do
         ingest_session: MyApp.IngestSession
 
   Internal callers resolve the active module through the helpers below.
+
+  ## Streams
+
+  List the stream modules under `config :soot_telemetry, streams: [...]`
+  and add `SootTelemetry.Registry` to the supervision tree; see
+  `SootTelemetry.Registry` and `SootTelemetry.ClickHouse.Migrator` for
+  how a declaration reaches the registry and ClickHouse.
   """
+
+  @doc """
+  The stream modules this application serves, from
+  `config :soot_telemetry, streams: [MyApp.Telemetry.Vibration, ...]`.
+
+  `SootTelemetry.Registry` registers them when it is started in the
+  host's supervision tree, and `mix soot_telemetry.migrate` /
+  `mix soot_telemetry.gen_migrations` work on them by default.
+  """
+  @spec streams() :: [module()]
+  def streams, do: Application.get_env(:soot_telemetry, :streams, [])
 
   @doc "Configured `StreamRow` resource module."
   @spec stream_row() :: module()

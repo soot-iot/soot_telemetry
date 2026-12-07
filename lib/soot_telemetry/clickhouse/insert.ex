@@ -3,7 +3,7 @@ defmodule SootTelemetry.ClickHouse.Insert do
   Build the `INSERT` statement the ClickHouse writer sends in front of a
   device's request body.
 
-  The body is never decoded in Elixir. Instead the statement reads it
+  The writer does not re-encode the body. The statement reads it
   through ClickHouse's `input()` table function, declared with only the
   columns a device may supply, and adds the server-owned columns in the
   `SELECT`:

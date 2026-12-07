@@ -55,6 +55,35 @@ the project adheres to semantic versioning.
 - Removed `SootTelemetry.Plug.Ingest.TenantSan`.
 - `mix sobelow` is aliased to `sobelow --config` so it can fail.
 
+### Added — registry and DDL lifecycle
+- `config :soot_telemetry, streams: [...]` lists the stream modules;
+  `SootTelemetry.Registry` is a child spec that registers them when the
+  host application starts (and fails the boot if it cannot).
+- `SootTelemetry.ClickHouse.Migrator` and `mix soot_telemetry.migrate`
+  apply DDL: create missing tables, add missing columns, update or
+  remove the TTL, all derived from the live table so re-running is a
+  no-op. Non-additive differences are reported per stream.
+- `ClickHouse.DDL.columns/1`, `add_columns/3`, `ttl/1`, `table_name/1`;
+  `Writer.ClickHouse.connection_options/1`; `Schema` action `activate`.
+- `mix soot_telemetry.install` writes the `:streams` config and adds
+  `SootTelemetry.Registry` to the host's supervision tree.
+
+### Changed — registry and DDL lifecycle (breaking)
+- `Registry.register/2` on an existing stream now rewrites `module`,
+  `tenant_scope`, `retention` and `partitioning` from the declaration
+  (and `clickhouse_table` when the option is given). It used to update
+  `current_schema_id` only.
+- Schema statuses mean something: registering a new fingerprint
+  deprecates the schema it replaces; registering an earlier declaration
+  reactivates its row; a fingerprint whose schema is `:retired` is
+  refused (`{:error, {:schema_retired, _}}`). The ingest plug answers
+  `500 no_active_schema` when the current schema is not `:active`.
+- `ClickHouse.DDL.alter_for_descriptor_change/3` emits
+  `ADD COLUMN IF NOT EXISTS`.
+- `mix soot_telemetry.gen_migrations` defaults to the configured
+  streams and refuses modules that are not streams; it no longer starts
+  the application.
+
 ### Changed
 - Toolchain: Elixir 1.20.5 / OTP 29.1.3 (`elixir: "~> 1.18"`). Ash
   `~> 3.39`, spark `~> 2.7`, plug `~> 1.20`, ch `~> 0.9`, igniter

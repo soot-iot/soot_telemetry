@@ -99,7 +99,8 @@ defmodule SootTelemetry.Plug.Ingest do
     * `423` — stream paused or retired (`status` says which).
     * `429` — a rate limit is exhausted (`retry-after` set).
     * `500` — the writer failed (`writer_error`; nothing was recorded,
-              retry), or the stream has no schema.
+              retry), or the stream's current schema is missing or not
+              `:active` (`no_active_schema`).
     * `503` — `upload_in_progress`: another upload from this device to
               this stream is being written (`retry-after` set).
 
@@ -206,7 +207,7 @@ defmodule SootTelemetry.Plug.Ingest do
 
   defp load_current_schema(%{current_schema_id: id}) do
     case Ash.get(SootTelemetry.schema(), id, actor: registry_sync()) do
-      {:ok, %_{} = schema} -> {:ok, schema}
+      {:ok, %{status: :active} = schema} -> {:ok, schema}
       _ -> {:error, :no_active_schema}
     end
   end

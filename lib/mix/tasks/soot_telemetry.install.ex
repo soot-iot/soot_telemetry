@@ -2,7 +2,7 @@ defmodule Mix.Tasks.SootTelemetry.Install.Docs do
   @moduledoc false
 
   def short_doc do
-    "Installs soot_telemetry: registers domain, plants default streams (cpu/memory/disk), wires /ingest"
+    "Installs soot_telemetry: registers domain, plants default streams (cpu/memory/disk), registers them at boot, wires /ingest"
   end
 
   def example do
@@ -29,8 +29,16 @@ defmodule Mix.Tasks.SootTelemetry.Install.Docs do
     a non-default sensor stream, the kind of thing a device-side
     integration target lights up.
 
+    The generated modules are listed under
+    `config :soot_telemetry, streams: [...]` and `SootTelemetry.Registry`
+    is added to the application's supervision tree (after the Repo, if
+    there is one), so the streams are registered every time the
+    application starts. `mix soot_telemetry.migrate` creates their
+    ClickHouse tables.
+
     The installer mounts `forward "/ingest", SootTelemetry.Plug.Ingest`
-    inside the `:device_mtls` scope created by `soot_core.install`.
+    inside the `:device_mtls` scope created by `soot_core.install`. The
+    plug resolves the client certificate to its `soot_core` device.
 
     Composed by `mix soot.install`; can also be run standalone.
 
@@ -82,6 +90,8 @@ if Code.ensure_loaded?(Igniter) do
       |> register_domain()
       |> generate_default_streams()
       |> maybe_generate_example_stream(options)
+      |> configure_streams(options)
+      |> register_streams_at_boot()
       |> mount_ingest_route()
       |> create_clickhouse_migrations_dir()
       |> configure_writer()
@@ -121,6 +131,42 @@ if Code.ensure_loaded?(Igniter) do
       else
         igniter
       end
+    end
+
+    # Lists the generated modules under `:soot_telemetry, :streams`,
+    # keeping whatever the operator already has there.
+    defp configure_streams(igniter, options) do
+      names =
+        [:cpu, :memory, :disk] ++ if(options[:example], do: [:outdoor_temperature], else: [])
+
+      modules = Enum.map(names, &stream_module_name(igniter, &1))
+
+      Igniter.Project.Config.configure(
+        igniter,
+        "config.exs",
+        :soot_telemetry,
+        [:streams],
+        modules,
+        updater: fn list ->
+          Enum.reduce_while(modules, {:ok, list}, fn module, {:ok, list} ->
+            case Igniter.Code.List.append_new_to_list(list, module) do
+              {:ok, list} -> {:cont, {:ok, list}}
+              other -> {:halt, other}
+            end
+          end)
+        end
+      )
+    end
+
+    # `SootTelemetry.Registry` writes through the stream and schema
+    # resources, so it has to start after the Repo backing them.
+    defp register_streams_at_boot(igniter) do
+      Igniter.Project.Application.add_new_child(igniter, SootTelemetry.Registry,
+        after: fn
+          module when is_atom(module) -> module |> Module.split() |> List.last() == "Repo"
+          _ -> false
+        end
+      )
     end
 
     defp generate_stream_module(igniter, name, body) do
@@ -405,20 +451,22 @@ if Code.ensure_loaded?(Igniter) do
       ingested batches go straight to ClickHouse via the `:ch` pool
       that `SootTelemetry.Application` starts on boot.
 
+      The stream modules are listed under
+      `config :soot_telemetry, streams: [...]`, and
+      `SootTelemetry.Registry` in your application's supervision tree
+      registers them at every boot. Add new stream modules to that list.
+
       Next steps:
 
-        mix soot_telemetry.gen_migrations   # render ClickHouse DDL
-        # then apply the rendered .sql files against your cluster
+        mix soot_telemetry.migrate          # create / alter the ClickHouse tables
+        mix soot_telemetry.gen_migrations --out priv/migrations/clickhouse/telemetry.sql
+                                            # or render the DDL to apply yourself
 
       The `:soot_telemetry, :clickhouse_url` key has been seeded in
       `config/dev.exs` and `config/test.exs`. Override in
       `config/runtime.exs` for production. Tune the writer pool /
       credentials with
       `config :soot_telemetry, SootTelemetry.Writer.ClickHouse, …`.
-
-      Register your stream modules at boot via
-      `SootTelemetry.Registry.register_all/1` (typically from your
-      Application supervision tree).
       """)
     end
   end

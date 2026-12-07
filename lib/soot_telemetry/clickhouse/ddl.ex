@@ -32,6 +32,7 @@ defmodule SootTelemetry.ClickHouse.DDL do
   `DateTime64` `ts`, `ts + INTERVAL …` otherwise.
   """
 
+  alias SootTelemetry.Schema.Descriptor
   alias SootTelemetry.Stream.{Field, Info}
 
   @doc """
@@ -64,7 +65,7 @@ defmodule SootTelemetry.ClickHouse.DDL do
 
     base
     |> append_partition_by(ch.partition_by)
-    |> append_ttl(ch.ttl || ttl_from_retention(Info.retention(module), Info.field(module, :ts)))
+    |> append_ttl(ttl(module))
     |> append_settings(ch.settings)
     |> Kernel.<>(";")
   end
@@ -77,47 +78,101 @@ defmodule SootTelemetry.ClickHouse.DDL do
 
   @doc """
   Diff two schema descriptors (as stored on `SootTelemetry.Schema`) and
-  return a list of `ALTER TABLE` statements describing the additive
-  changes (new columns only). Anything that isn't additive returns
+  return the `ALTER TABLE` statements for the additive changes (new
+  columns only). Anything that isn't additive returns
   `{:error, :non_additive}` so the operator is forced to handle it
   explicitly.
+
+  `SootTelemetry.ClickHouse.Migrator` applies the same diff against the
+  columns a live table actually has; see `add_columns/3`.
   """
   @spec alter_for_descriptor_change(String.t(), map(), map()) ::
           {:ok, [String.t()]} | {:error, :non_additive}
-  def alter_for_descriptor_change(
-        table,
-        %{"fields" => from} = _from_desc,
-        %{"fields" => to} = _to_desc
-      ) do
-    diff(from, to, table)
+  def alter_for_descriptor_change(table, from_descriptor, to_descriptor) do
+    case add_columns(table, columns(from_descriptor), columns(to_descriptor)) do
+      {:ok, statements} -> {:ok, Enum.map(statements, &(&1 <> ";"))}
+      {:error, {:non_additive, _}} -> {:error, :non_additive}
+    end
   end
 
-  def alter_for_descriptor_change(table, %{fields: from}, %{fields: to}),
-    do: diff(from, to, table)
+  @typedoc "A column as ClickHouse reports it: name and type."
+  @type column :: {name :: String.t(), type :: String.t()}
 
-  defp diff(from, to, table) do
-    from_names = MapSet.new(from, &normalize_name/1)
-    added = Enum.filter(to, &(not MapSet.member?(from_names, normalize_name(&1))))
+  @typedoc "Why a table cannot be brought to a declaration by adding columns."
+  @type difference ::
+          {:removed, name :: String.t()}
+          | {:changed, name :: String.t(), existing :: String.t(), wanted :: String.t()}
 
-    removed_or_changed =
-      Enum.any?(from, fn old ->
-        case Enum.find(to, &(normalize_name(&1) == normalize_name(old))) do
-          nil -> true
-          new -> not field_compatible?(old, new)
+  @doc """
+  The columns of a stream module or of a stored schema descriptor, as
+  `{name, ClickHouse type}` in declaration order.
+  """
+  @spec columns(module() | map()) :: [column()]
+  def columns(module) when is_atom(module) do
+    Enum.map(Info.fields(module), fn f ->
+      {Atom.to_string(f.name), column_type(f.type, f.required, f.dictionary)}
+    end)
+  end
+
+  def columns(descriptor) when is_map(descriptor) do
+    case Descriptor.fields(descriptor) do
+      {:ok, fields} ->
+        Enum.map(fields, &{&1.name, column_type(&1.type, &1.required, &1.dictionary)})
+
+      {:error, _} ->
+        []
+    end
+  end
+
+  @doc """
+  The statements that bring a table with the columns `existing` to the
+  columns `wanted`, when adding columns is all it takes.
+
+  Each statement is `ALTER TABLE <table> ADD COLUMN IF NOT EXISTS ...`,
+  so running the list twice is harmless. A column that `existing` has
+  and `wanted` does not, or whose type differs, cannot be handled by
+  adding: the result is `{:error, {:non_additive, differences}}` and no
+  statement is produced.
+  """
+  @spec add_columns(String.t(), [column()], [column()]) ::
+          {:ok, [String.t()]} | {:error, {:non_additive, [difference(), ...]}}
+  def add_columns(table, existing, wanted) do
+    wanted_types = Map.new(wanted)
+    existing_types = Map.new(existing)
+
+    differences =
+      Enum.flat_map(existing, fn {name, type} ->
+        case Map.fetch(wanted_types, name) do
+          :error -> [{:removed, name}]
+          {:ok, ^type} -> []
+          {:ok, wanted_type} -> [{:changed, name, type, wanted_type}]
         end
       end)
 
-    if removed_or_changed do
-      {:error, :non_additive}
-    else
-      stmts =
-        added
-        |> Enum.map(fn f ->
-          "ALTER TABLE #{table} ADD COLUMN #{render_column(struct_from_descriptor(f))};"
-        end)
+    case differences do
+      [] ->
+        {:ok,
+         for {name, type} <- wanted, not is_map_key(existing_types, name) do
+           "ALTER TABLE #{table} ADD COLUMN IF NOT EXISTS #{name} #{type}"
+         end}
 
-      {:ok, stmts}
+      differences ->
+        {:error, {:non_additive, differences}}
     end
+  end
+
+  @doc "The default table name of a stream: `telemetry_<name>`."
+  @spec table_name(module()) :: String.t()
+  def table_name(module), do: default_table_name(module)
+
+  @doc """
+  The table TTL expression of a stream — `clickhouse ttl` if set,
+  otherwise the one derived from `retention` — or `nil`.
+  """
+  @spec ttl(module()) :: String.t() | nil
+  def ttl(module) do
+    Info.clickhouse(module).ttl ||
+      ttl_from_retention(Info.retention(module), Info.field(module, :ts))
   end
 
   # ─── helpers ───────────────────────────────────────────────────────────
@@ -142,9 +197,6 @@ defmodule SootTelemetry.ClickHouse.DDL do
   defp render_column(%Field{} = f) do
     Atom.to_string(f.name) <> " " <> column_type(f.type, f.required, f.dictionary)
   end
-
-  defp render_column(%{name: name, type: type, required: req?, dictionary: dict?}),
-    do: render_column(%Field{name: name, type: type, required: req?, dictionary: dict?})
 
   defp clickhouse_type(:int8), do: "Int8"
   defp clickhouse_type(:int16), do: "Int16"
@@ -195,43 +247,4 @@ defmodule SootTelemetry.ClickHouse.DDL do
   defp interval_unit(:days), do: "DAY"
   defp interval_unit(:months), do: "MONTH"
   defp interval_unit(:years), do: "YEAR"
-
-  defp normalize_name(%Field{name: n}), do: to_string(n)
-  defp normalize_name(%{name: n}), do: to_string(n)
-  defp normalize_name(%{"name" => n}), do: to_string(n)
-
-  defp field_compatible?(old, new) do
-    fetch(old, :type) == fetch(new, :type) and
-      fetch(old, :required) == fetch(new, :required) and
-      fetch(old, :dictionary) == fetch(new, :dictionary)
-  end
-
-  defp fetch(map, key) when is_map(map) do
-    Map.get(map, key) ||
-      Map.get(map, to_string(key)) ||
-      Map.get(map, Atom.to_string(key))
-  end
-
-  defp struct_from_descriptor(%{"name" => name, "type" => type} = m) do
-    %Field{
-      name: maybe_atom(name),
-      type: maybe_atom(type),
-      required: Map.get(m, "required", false),
-      dictionary: Map.get(m, "dictionary", false),
-      server_set: Map.get(m, "server_set", false),
-      monotonic: Map.get(m, "monotonic", false)
-    }
-  end
-
-  defp struct_from_descriptor(%Field{} = f), do: f
-  defp struct_from_descriptor(%{name: _} = m), do: struct(Field, m)
-
-  # Schema descriptors are persisted as :map with string keys; we
-  # round-trip through atoms because the DSL works in atoms. Field
-  # names and types must already exist as atoms — they're declared in
-  # the consumer app's DSL at compile time. String.to_existing_atom/1
-  # turns a stale stored descriptor (atom no longer in the BEAM) into
-  # an explicit ArgumentError instead of growing the atom table.
-  defp maybe_atom(v) when is_atom(v), do: v
-  defp maybe_atom(v) when is_binary(v), do: String.to_existing_atom(v)
 end

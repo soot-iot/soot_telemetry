@@ -2,6 +2,7 @@ defmodule SootTelemetry.ClickHouse.DDLTest do
   use ExUnit.Case, async: true
 
   alias SootTelemetry.ClickHouse.DDL
+  alias SootTelemetry.Schema.Fingerprint
   alias SootTelemetry.Test.Fixtures.{Power, Vibration}
 
   describe "create_table/2" do
@@ -122,7 +123,7 @@ defmodule SootTelemetry.ClickHouse.DDLTest do
       }
 
       assert {:ok, [stmt]} = DDL.alter_for_descriptor_change("telemetry_x", from, to)
-      assert stmt =~ "ALTER TABLE telemetry_x ADD COLUMN extra Nullable(Float32)"
+      assert stmt == "ALTER TABLE telemetry_x ADD COLUMN IF NOT EXISTS extra Nullable(Float32);"
     end
 
     test "removed column → :non_additive" do
@@ -150,6 +151,59 @@ defmodule SootTelemetry.ClickHouse.DDLTest do
       }
 
       assert {:error, :non_additive} = DDL.alter_for_descriptor_change("t", from, to)
+    end
+  end
+
+  describe "columns/1" do
+    test "a module and its stored descriptor render the same columns" do
+      from_module = DDL.columns(Vibration)
+      descriptor = Vibration |> Fingerprint.descriptor() |> Jason.encode!() |> Jason.decode!()
+
+      assert from_module == DDL.columns(descriptor)
+      assert {"ts", "DateTime64(6, 'UTC')"} in from_module
+      assert {"tenant_id", "LowCardinality(String)"} in from_module
+      assert {"axis_x", "Nullable(Float32)"} in from_module
+    end
+  end
+
+  describe "add_columns/3" do
+    @existing [{"ts", "DateTime64(6, 'UTC')"}, {"watts", "Nullable(Float32)"}]
+
+    test "one idempotent statement per missing column, in declaration order" do
+      wanted =
+        [{"ts", "DateTime64(6, 'UTC')"}, {"volts", "Float32"}] ++
+          tl(@existing) ++ [{"note", "Nullable(String)"}]
+
+      assert DDL.add_columns("db.t", @existing, wanted) ==
+               {:ok,
+                [
+                  "ALTER TABLE db.t ADD COLUMN IF NOT EXISTS volts Float32",
+                  "ALTER TABLE db.t ADD COLUMN IF NOT EXISTS note Nullable(String)"
+                ]}
+    end
+
+    test "nothing to add" do
+      assert DDL.add_columns("t", @existing, @existing) == {:ok, []}
+      assert DDL.add_columns("t", @existing, Enum.reverse(@existing)) == {:ok, []}
+    end
+
+    test "removed and retyped columns are reported, and nothing is generated" do
+      wanted = [{"ts", "DateTime64(3, 'UTC')"}, {"extra", "Int8"}]
+
+      assert DDL.add_columns("t", @existing, wanted) ==
+               {:error,
+                {:non_additive,
+                 [
+                   {:changed, "ts", "DateTime64(6, 'UTC')", "DateTime64(3, 'UTC')"},
+                   {:removed, "watts"}
+                 ]}}
+    end
+  end
+
+  describe "ttl/1" do
+    test "derived from retention, or nil" do
+      assert DDL.ttl(Vibration) == "toDateTime(ts) + INTERVAL 12 MONTH"
+      assert DDL.ttl(Power) == nil
     end
   end
 end

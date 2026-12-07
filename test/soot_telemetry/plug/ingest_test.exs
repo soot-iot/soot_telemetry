@@ -345,6 +345,54 @@ defmodule SootTelemetry.Plug.IngestTest do
       assert error(conn)["status"] == "retired"
     end
 
+    test "after a schema change only the new fingerprint is accepted", ctx do
+      assert upload(ctx, 1..3).status == 204
+
+      defmodule VibrationV2 do
+        use SootTelemetry.Stream.Definition
+
+        telemetry_stream do
+          name :vibration
+
+          fields do
+            field :ts, :timestamp_us, required: true
+            field :tenant_id, :string, server_set: true, required: true
+            field :axis_x, :float32
+            field :sequence, :uint64, monotonic: true
+          end
+
+          clickhouse do
+            order_by([:tenant_id, :ts])
+          end
+        end
+      end
+
+      {:ok, %{schema: v2}} = Registry.register(VibrationV2)
+
+      conn = upload(ctx, 4..6)
+      assert conn.status == 409
+      assert %{"error" => "fingerprint_mismatch", "expected" => expected} = error(conn)
+      assert expected == v2.fingerprint
+
+      body =
+        ArrowBody.vibration_columns(4..6)
+        |> ArrowBody.drop_column("axis_y")
+        |> ArrowBody.drop_column("axis_z")
+        |> ArrowBody.encode()
+
+      assert post(ctx.device, :vibration, body, headers(v2, 4..6)).status == 204
+
+      # The sequence carries over the schema change.
+      assert session(ctx).sequence_high_water == 6
+    end
+
+    test "a current schema that was retired → 500 no_active_schema", ctx do
+      {:ok, _} = SootTelemetry.Schema.retire(ctx.schema, authorize?: false)
+      conn = upload(ctx, 1..3)
+      assert conn.status == 500
+      assert error(conn)["error"] == "no_active_schema"
+    end
+
     test "stream pointing at a missing schema → 500 no_active_schema", ctx do
       {:ok, _} =
         Ash.update(ctx.stream, %{current_schema_id: Ash.UUID.generate()},

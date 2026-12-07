@@ -90,8 +90,10 @@ is what devices receive in their contract bundle.
 
 ## Resources
 
-* `SootTelemetry.Schema` — immutable, versioned schema rows. One row per
-  unique fingerprint per stream.
+* `SootTelemetry.Schema` — versioned schema rows, one per unique
+  fingerprint per stream. Fingerprint and descriptor never change; the
+  status is `:active` for the stream's current schema, `:deprecated`
+  for the ones it replaced, `:retired` when an operator rules one out.
 * `SootTelemetry.StreamRow` — registered streams. Points at
   `current_schema_id`. Lifecycle: `:active` ⇄ `:paused`, terminal
   `:retired`.
@@ -108,20 +110,57 @@ at them. The ingest session's `claim` / `commit` / `release` actions
 are conditional updates, so the data layer behind it must apply an
 update's filter and write in one statement (AshPostgres does).
 
-## Registry
+## From declaration to a working stream
 
-`SootTelemetry.Registry.register/1` upserts the Schema and StreamRow
-rows for a module. Re-running with an unchanged module is idempotent;
-a fingerprint change creates a new schema row, advances the version,
-and updates the stream's `current_schema_id`. Nothing calls it for you:
-run it from your application's start-up.
+Three steps, in this order on every deploy:
 
-```elixir
-SootTelemetry.Registry.register_all([
-  MyApp.Telemetry.Vibration,
-  MyApp.Telemetry.Power
-])
-```
+1. **Declare** the stream module and list it in config:
+
+   ```elixir
+   config :soot_telemetry,
+     streams: [MyApp.Telemetry.Vibration, MyApp.Telemetry.Power]
+   ```
+
+2. **Migrate ClickHouse**: `mix soot_telemetry.migrate`, or in a release
+   `bin/my_app eval "SootTelemetry.ClickHouse.Migrator.migrate!()"`.
+   For each configured stream it compares the declaration with the
+   table as it exists and creates the table, adds missing columns
+   (`ALTER TABLE … ADD COLUMN IF NOT EXISTS`) or updates the TTL
+   (`MODIFY TTL` / `REMOVE TTL`). It is derived from the live table, so
+   running it again does nothing. Changes that adding cannot make — a
+   removed or retyped column, a different `order_by` or engine — are
+   reported per stream and left for you; that stream is not touched and
+   the task exits non-zero. `partition_by` and `settings` of an existing
+   table are not compared.
+
+3. **Register at boot**: put `SootTelemetry.Registry` in your
+   supervision tree after the Repo.
+
+   ```elixir
+   children = [MyApp.Repo, SootTelemetry.Registry, MyAppWeb.Endpoint]
+   ```
+
+   It registers every configured stream before the next child starts
+   and fails the boot if one cannot be registered. A new stream gets
+   schema version 1. A changed declaration gets the next version, which
+   becomes the stream's current, `:active` schema, while the previous
+   one becomes `:deprecated`; from then on the ingest endpoint accepts
+   the new fingerprint only and answers the old one with
+   `409 fingerprint_mismatch`. Reverting a declaration reactivates its
+   old schema row. The stream row's `module`, `tenant_scope`,
+   `retention` and `partitioning` follow the declaration on every
+   registration; `clickhouse_table` changes only when
+   `Registry.register(module, clickhouse_table: …)` says so. Pause and
+   retirement set at runtime survive re-registration.
+
+`mix soot_telemetry.install` does 1 and 3 for the streams it generates.
+`SootTelemetry.Registry.register/2` and `register_all/2` do step 3 from
+code.
+
+Migrate before the new code serves traffic. If a new schema is
+registered first, inserts fail until the columns exist: devices get
+`500 writer_error`, nothing is recorded, and their retries succeed once
+the migration has run.
 
 ## Ingest endpoint
 
@@ -266,11 +305,6 @@ FROM input('`ts` DateTime64(6, \'UTC\'), `axis_x` Nullable(Float32), …')
 FORMAT ArrowStream
 ```
 
-Known limit:
-
-* Stream registration and ClickHouse DDL are not applied for you; see
-  "Registry" above and "Not implemented" below.
-
 ## Rate limiting
 
 Token-bucket, ETS-backed. Two bucket kinds:
@@ -296,35 +330,47 @@ Type mapping covers every Arrow logical type the DSL accepts (see the
 table in the moduledoc); `required: false` columns are wrapped in
 `Nullable(_)`, `dictionary: true` columns in `LowCardinality(_)`
 (outermost), and `retention` / `clickhouse ttl` are surfaced as the
-table TTL. The output for a stream using every type and flag is run
-against a real ClickHouse in the test suite.
+table TTL.
 
-`alter_for_descriptor_change/3` diffs two stored schema descriptors and
-returns the additive `ALTER TABLE ADD COLUMN` statements; non-additive
-changes (removed column, type change) return `{:error, :non_additive}`
-so the operator is forced to handle them explicitly.
+`DDL.add_columns/3` diffs the columns a table has against the declared
+ones and returns the `ALTER TABLE … ADD COLUMN IF NOT EXISTS`
+statements, or `{:error, {:non_additive, differences}}` for a removed
+or retyped column. `alter_for_descriptor_change/3` does the same
+between two stored schema descriptors.
+`SootTelemetry.ClickHouse.Migrator` is what runs them.
+
+The migrator, the generated DDL for a stream using every type and flag,
+and the writer are all exercised against a real ClickHouse in the test
+suite.
 
 ## Mix tasks
 
 ```sh
-mix soot_telemetry.gen_migrations \
-      --out priv/migrations/V0001__telemetry_streams.sql \
-      --stream MyApp.Telemetry.Vibration \
-      --stream MyApp.Telemetry.Power \
-      [--database iot]
+mix soot_telemetry.migrate [--dry-run] [--stream MyApp.Telemetry.Vibration] [--database iot]
+
+mix soot_telemetry.gen_migrations --out priv/migrations/clickhouse/telemetry.sql \
+      [--stream MyApp.Telemetry.Vibration] [--database iot]
 ```
+
+Both default to the streams in `config :soot_telemetry, streams:`.
+`migrate` applies DDL as described above; `gen_migrations` only writes
+the `CREATE TABLE` statements to a file, for review or for a deployment
+that applies SQL with its own tooling.
 
 `mix soot_telemetry.install` (Igniter) registers `SootTelemetry.Domain`,
 generates `cpu` / `memory` / `disk` stream modules (plus
-`outdoor_temperature` with `--example`), mounts the ingest route, and
-sets the ClickHouse writer and `:clickhouse_url` in the host's config.
+`outdoor_temperature` with `--example`), lists them under `:streams`,
+adds `SootTelemetry.Registry` to the application's children, mounts the
+ingest route, and sets the ClickHouse writer and `:clickhouse_url` in
+the host's config.
 
-## Not implemented
+## Out of scope
 
-* Applying DDL. `gen_migrations` writes a `.sql` file; running it, and
-  running the `ALTER TABLE` statements from
-  `alter_for_descriptor_change/3` on a schema change, is up to you.
-* Backfill on schema change, multi-region replication.
+* Non-additive schema changes (dropping or retyping a column, changing
+  the sorting key) and backfills. The migrator reports them; carrying
+  them out is an operator decision.
+* Multi-region replication.
+* Sequence numbers above 2^63 − 1.
 
 ## Tests
 

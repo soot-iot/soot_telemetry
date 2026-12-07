@@ -113,6 +113,17 @@ defmodule SootTelemetry.Resource.Schema.Transformers.Inject do
              ]
            ),
          {:ok, dsl_state} <-
+           Builder.add_new_action(dsl_state, :update, :activate,
+             description: "Make a deprecated schema the active one again.",
+             accept: [],
+             require_atomic?: false,
+             changes: [
+               Builder.build_action_change(
+                 {Ash.Resource.Change.SetAttribute, attribute: :status, value: :active}
+               )
+             ]
+           ),
+         {:ok, dsl_state} <-
            Builder.add_new_action(dsl_state, :update, :retire,
              accept: [],
              require_atomic?: false,
@@ -146,6 +157,7 @@ defmodule SootTelemetry.Resource.Schema.Transformers.Inject do
              args: [:stream_name, :version, :fingerprint, :descriptor]
            ),
          {:ok, dsl_state} <- Builder.add_new_interface(dsl_state, :deprecate),
+         {:ok, dsl_state} <- Builder.add_new_interface(dsl_state, :activate),
          {:ok, dsl_state} <- Builder.add_new_interface(dsl_state, :retire),
          {:ok, dsl_state} <-
            Builder.add_new_interface(dsl_state, :get_for_stream_fingerprint,
