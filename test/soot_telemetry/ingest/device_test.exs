@@ -65,8 +65,9 @@ defmodule SootTelemetry.Ingest.DeviceTest do
     setup do
       # The ETS table only exists once a device has been written.
       on_exit(fn ->
-        if :ets.whereis(SootCore.Device) != :undefined,
-          do: :ets.delete_all_objects(SootCore.Device)
+        for table <- [SootCore.Device, SootCore.Tenant], :ets.whereis(table) != :undefined do
+          :ets.delete_all_objects(table)
+        end
       end)
 
       :ok
@@ -87,14 +88,19 @@ defmodule SootTelemetry.Ingest.DeviceTest do
       conn(:post, "/") |> assign(:ash_pki_actor, actor)
     end
 
-    defp seed_device!(attrs) do
-      Ash.Seed.seed!(
-        SootCore.Device,
-        Map.merge(
-          %{tenant_id: Ash.UUID.generate(), serial: "SN-#{System.unique_integer([:positive])}"},
-          attrs
-        )
-      )
+    # The resolver only resolves devices of an `:active` tenant, so the
+    # device needs a real tenant row.
+    defp seed_device!(attrs, tenant_status \\ :active) do
+      n = System.unique_integer([:positive])
+
+      tenant =
+        Ash.Seed.seed!(SootCore.Tenant, %{
+          slug: "tenant-#{n}",
+          name: "Tenant #{n}",
+          status: tenant_status
+        })
+
+      Ash.Seed.seed!(SootCore.Device, Map.merge(%{tenant_id: tenant.id, serial: "SN-#{n}"}, attrs))
     end
 
     test "the certificate is resolved to its soot_core device" do
@@ -129,6 +135,17 @@ defmodule SootTelemetry.Ingest.DeviceTest do
 
       assert {:error, {:device_not_operational, :bootstrapped}} =
                Device.fetch(mtls_conn(certificate_id))
+    end
+
+    test "a device of a suspended tenant is :unknown_device" do
+      certificate_id = Ash.UUID.generate()
+
+      seed_device!(
+        %{state: :operational, operational_certificate_id: certificate_id},
+        :suspended
+      )
+
+      assert {:error, :unknown_device} = Device.fetch(mtls_conn(certificate_id))
     end
 
     test "a custom :device_assign does not fall back to the certificate" do
