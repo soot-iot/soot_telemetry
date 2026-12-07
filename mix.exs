@@ -2,13 +2,13 @@ defmodule SootTelemetry.MixProject do
   use Mix.Project
 
   @version "0.1.0"
-  @source_url "https://github.com/lawik/soot_telemetry"
+  @source_url "https://github.com/soot-iot/soot_telemetry"
 
   def project do
     [
       app: :soot_telemetry,
       version: @version,
-      elixir: "~> 1.16",
+      elixir: "~> 1.18",
       elixirc_paths: elixirc_paths(Mix.env()),
       start_permanent: Mix.env() == :prod,
       consolidate_protocols: Mix.env() == :prod,
@@ -74,23 +74,23 @@ defmodule SootTelemetry.MixProject do
 
   defp deps do
     [
-      {:ash, "~> 3.24"},
-      {:spark, "~> 2.6"},
-      {:ash_pki, github: "soot-iot/ash_pki", branch: "main", override: true},
-      {:soot_core, github: "soot-iot/soot_core", branch: "main", override: true},
-      {:plug, "~> 1.19"},
+      {:ash, "~> 3.39"},
+      {:spark, "~> 2.7"},
+      {:ash_pki, github: "soot-iot/ash_pki", branch: "main"},
+      {:soot_core, github: "soot-iot/soot_core", branch: "main"},
+      {:plug, "~> 1.20"},
       {:jason, "~> 1.4"},
-      {:ch, "~> 0.7"},
-      {:igniter, "~> 0.6", optional: true},
+      {:ch, "~> 0.9"},
+      {:igniter, "~> 0.9", optional: true},
 
       # Dev / test
       {:credo, "~> 1.7", only: [:dev, :test], runtime: false},
       {:dialyxir, "~> 1.4", only: [:dev, :test], runtime: false},
-      {:ex_doc, "~> 0.34", only: [:dev], runtime: false},
+      {:ex_doc, "~> 0.40", only: [:dev], runtime: false},
       {:mix_audit, "~> 2.1", only: [:dev, :test], runtime: false},
       {:simple_sat, "~> 0.1", only: [:dev, :test]},
-      {:sobelow, "~> 0.13", only: [:dev, :test], runtime: false},
-      {:usage_rules, "~> 1.2", only: [:dev], runtime: false}
+      {:sobelow, "~> 0.19", only: [:dev, :test], runtime: false},
+      {:usage_rules, "~> 1.3", only: [:dev], runtime: false}
     ]
   end
 end
