@@ -29,34 +29,35 @@ defmodule Mix.Tasks.SootTelemetry.InstallTest do
     :ok
   end
 
-  defp project_with_router do
+  defp project_with_router(extra_files \\ %{}) do
     test_project(
-      files: %{
-        "lib/test_web/router.ex" => """
-        defmodule TestWeb.Router do
-          use Phoenix.Router
+      files:
+        Map.merge(extra_files, %{
+          "lib/test_web/router.ex" => """
+          defmodule TestWeb.Router do
+            use Phoenix.Router
 
-          pipeline :device_mtls do
-            plug AshPki.Plug.MTLS, require_known_certificate: true
-          end
+            pipeline :device_mtls do
+              plug AshPki.Plug.MTLS, require_known_certificate: true
+            end
 
-          scope "/" do
-            pipe_through :device_mtls
+            scope "/" do
+              pipe_through :device_mtls
 
-            forward "/enroll", SootCore.Plug.Enroll
-          end
-        end
-        """,
-        "lib/test_web.ex" => """
-        defmodule TestWeb do
-          def router do
-            quote do
-              use Phoenix.Router
+              forward "/enroll", SootCore.Plug.Enroll
             end
           end
-        end
-        """
-      }
+          """,
+          "lib/test_web.ex" => """
+          defmodule TestWeb do
+            def router do
+              quote do
+                use Phoenix.Router
+              end
+            end
+          end
+          """
+        })
     )
   end
 
@@ -323,6 +324,33 @@ defmodule Mix.Tasks.SootTelemetry.InstallTest do
 
       assert_unchanged(result, "lib/test/telemetry_stream.ex")
       assert_unchanged(result, "lib/test/telemetry.ex")
+    end
+
+    test "generating resources when a migration already carries the name: a suffix" do
+      migration = "defmodule Test.Repo.Migrations.InstallSootTelemetry do\nend\n"
+
+      queued = fn files ->
+        result =
+          files
+          |> Map.new(&{"priv/repo/migrations/#{&1}.exs", migration})
+          |> project_with_router()
+          |> Igniter.compose_task("soot_telemetry.install", [])
+
+        for {"ash.codegen", [name]} <- result.tasks, do: name
+      end
+
+      assert queued.(["20260101000000_install_soot_telemetry_extensions_1"]) ==
+               ["install_soot_telemetry"]
+
+      assert queued.([
+               "20260101000000_install_soot_telemetry_extensions_1",
+               "20260101000001_install_soot_telemetry"
+             ]) == ["install_soot_telemetry_2"]
+
+      assert queued.([
+               "20260101000001_install_soot_telemetry",
+               "20260201000000_install_soot_telemetry_2"
+             ]) == ["install_soot_telemetry_3"]
     end
 
     test "writes no empty placeholder files" do

@@ -393,8 +393,10 @@ soot_telemetry`) sets a host application up from nothing:
   `telemetry_streams`, `telemetry_ingest_sessions`), the domain
   `<App>.Telemetry` that lists them (so `mix ash.codegen` sees them),
   and registers all four in config; the one queued migration is named
-  `install_soot_telemetry` (never `initialize`) and also holds the
-  `soot_core` and `ash_pki` tables on a first install;
+  `install_soot_telemetry` (never `initialize`; `_2`, `_3`, ... when a
+  migration of that name exists) and also holds the `soot_core` and
+  `ash_pki` tables on a first install; a re-run that generates nothing
+  queues none;
 * sets `config :ash, default_string_length_count: :codepoints` if unset;
 * generates `cpu` / `memory` / `disk` stream modules (plus
   `outdoor_temperature` with `--example`), lists them under `:streams`,

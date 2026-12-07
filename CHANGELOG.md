@@ -6,6 +6,19 @@ the project adheres to semantic versioning.
 
 ## [Unreleased]
 
+### Fixed
+- `mix soot_telemetry.install` run again after a generated resource was
+  deleted generates it again, and queued a second
+  `ash.codegen install_soot_telemetry`: two migrations of one name,
+  which Ecto refuses to run. The name now gets a numeric suffix
+  (`install_soot_telemetry_2`, `_3`, ...) when a migration carrying it
+  exists in `priv/<repo>/migrations`.
+
+### Changed
+- `mix credo` uses the shared `AshPki.Credo.NoAuthorizeFalse` check
+  (compiled into ash_pki when the project has credo) instead of a copy
+  in `priv/credo/checks/`.
+
 ### Changed — installer (breaking)
 - `mix soot_telemetry.install` generates AshPostgres-backed
   `<App>.TelemetrySchema`, `<App>.TelemetryStream` and

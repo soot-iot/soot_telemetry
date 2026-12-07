@@ -178,6 +178,12 @@ if Code.ensure_loaded?(Igniter) do
     # `install_soot_core` and `install_ash_pki`), otherwise the names
     # that were queued are left as they are. ash_pki and soot_core
     # follow the same rule.
+    #
+    # Nothing is queued unless this run generated resources, so a plain
+    # re-run writes no migration. A re-run after some of the generated
+    # resources were deleted does generate them again, and a second
+    # migration with the name of the first does not run either: see
+    # `unique_codegen_name/2`.
     defp name_codegen(igniter, generated?) do
       {codegen, others} = Enum.split_with(igniter.tasks, &match?({"ash.codegen", [_ | _]}, &1))
 
@@ -187,13 +193,48 @@ if Code.ensure_loaded?(Igniter) do
         |> Enum.reject(&(&1 == "initialize"))
         |> Enum.uniq()
 
-      case if(generated?, do: [@codegen_name], else: queued) do
+      names = if generated?, do: [unique_codegen_name(igniter, @codegen_name)], else: queued
+
+      case names do
         [] ->
           %{igniter | tasks: others}
 
         names ->
           Igniter.add_task(%{igniter | tasks: others}, "ash.codegen", [Enum.join(names, "_and_")])
       end
+    end
+
+    # Ecto refuses to run two migrations with one name. `base` when no
+    # migration of the project carries it yet, otherwise the first of
+    # `base_2`, `base_3`, ... that is free.
+    defp unique_codegen_name(igniter, base) do
+      taken = migration_names(igniter)
+
+      1
+      |> Stream.iterate(&(&1 + 1))
+      |> Stream.map(fn
+        1 -> base
+        n -> "#{base}_#{n}"
+      end)
+      |> Enum.find(&(&1 not in taken))
+    end
+
+    # The names (file name without timestamp and extension) of the
+    # migrations in `priv/<repo>/migrations`. Migrations are written by
+    # `mix ash.codegen`, not through Igniter, so outside of Igniter's
+    # test mode (where the project is a map of files) they are read
+    # from disk.
+    defp migration_names(igniter) do
+      paths =
+        if igniter.assigns[:test_mode?] do
+          Map.keys(igniter.assigns[:test_files] || %{})
+        else
+          Path.wildcard("priv/*/migrations/*.exs")
+        end
+
+      for path <- paths,
+          [_, name] <- [Regex.run(~r{(?:^|/)priv/[^/]+/migrations/\d+_(.+)\.exs$}, path)],
+          do: name
     end
 
     defp generate_consumer_resources(igniter) do

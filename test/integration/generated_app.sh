@@ -161,4 +161,26 @@ mix run "$repo/test/integration/generated_app_check.exs" "$work/state"
 step "Checks after a restart (separate BEAM)"
 mix run "$repo/test/integration/generated_app_restart.exs" "$work/state"
 
+# Last, because it rewrites the schema: a resource that is gone (file,
+# snapshot and table) is generated again by the installer, and the
+# migration for it must not reuse the name of the first one, or Ecto
+# refuses to migrate at all.
+step "Re-installing after a generated resource was deleted: a second, differently named migration"
+rm lib/telemetry_host/ingest_session.ex
+rm -rf priv/resource_snapshots/repo/telemetry_ingest_sessions
+mix run --no-start -e '
+  {:ok, _} = Application.ensure_all_started(:ecto_sql)
+  {:ok, _} = Application.ensure_all_started(:postgrex)
+  {:ok, _} = TelemetryHost.Repo.start_link()
+  TelemetryHost.Repo.query!("DROP TABLE telemetry_ingest_sessions")
+' 2>/dev/null || fail "could not drop telemetry_ingest_sessions"
+mix soot_telemetry.install --yes
+test -f lib/telemetry_host/ingest_session.ex || fail "installer did not generate IngestSession again"
+ls priv/repo/migrations/*_install_soot_telemetry_2.exs >/dev/null ||
+  fail "no migration named install_soot_telemetry_2: $(ls priv/repo/migrations)"
+test "$(ls priv/repo/migrations/*_install_soot_telemetry.exs | wc -l)" = 1 ||
+  fail "two migrations named install_soot_telemetry"
+mix ash.migrate
+mix ash.codegen --check
+
 step "generated app OK"
