@@ -3,26 +3,9 @@ defmodule SootTelemetry.Resource.IngestSession.Transformers.Inject do
   use Spark.Dsl.Transformer
 
   alias Ash.Resource.Builder
-  alias SootTelemetry.IngestSession.Changes.ClampSequenceHighWater
+  alias SootTelemetry.IngestSession.Changes
   alias SootTelemetry.Resource.IngestSession.Preparations
   alias Spark.Dsl.Transformer
-
-  require Ash.Expr
-  import Ash.Expr, only: [arg: 1]
-
-  @bump_batch_count Builder.build_action_change(
-                      {Ash.Resource.Change.Atomic,
-                       attribute: :batch_count,
-                       expr: Ash.Expr.expr(batch_count + 1),
-                       cast_atomic?: true}
-                    )
-
-  @bump_byte_count Builder.build_action_change(
-                     {Ash.Resource.Change.Atomic,
-                      attribute: :byte_count,
-                      expr: Ash.Expr.expr(byte_count + ^arg(:bytes)),
-                      cast_atomic?: true}
-                   )
 
   @impl true
   def before?(Ash.Resource.Transformers.CachePrimaryKey), do: true
@@ -75,7 +58,24 @@ defmodule SootTelemetry.Resource.IngestSession.Transformers.Inject do
            Builder.add_new_attribute(dsl_state, :byte_count, :integer, default: 0, public?: true),
          {:ok, dsl_state} <-
            Builder.add_new_attribute(dsl_state, :sequence_high_water, :integer,
+             description: "`x-sequence-end` of the last accepted batch.",
              default: 0,
+             allow_nil?: false,
+             public?: true
+           ),
+         {:ok, dsl_state} <-
+           Builder.add_new_attribute(dsl_state, :last_sequence_start, :integer,
+             description:
+               "`x-sequence-start` of the last accepted batch; nil until one is accepted.",
+             public?: true
+           ),
+         {:ok, dsl_state} <-
+           Builder.add_new_attribute(dsl_state, :claim_token, :string,
+             description: "Set while one upload holds the row; see `claim_expires_at`.",
+             public?: true
+           ),
+         {:ok, dsl_state} <-
+           Builder.add_new_attribute(dsl_state, :claim_expires_at, :utc_datetime_usec,
              public?: true
            ),
          {:ok, dsl_state} <- Builder.add_new_create_timestamp(dsl_state, :inserted_at) do
@@ -117,23 +117,38 @@ defmodule SootTelemetry.Resource.IngestSession.Transformers.Inject do
              accept: [:device_id, :tenant_id, :stream_id, :stream_name, :opened_at]
            ),
          {:ok, dsl_state} <-
-           Builder.add_new_action(dsl_state, :update, :record_batch,
-             description: "Bump batch_count, byte_count, last_batch_at, and sequence_high_water.",
+           Builder.add_new_action(dsl_state, :update, :claim,
+             description:
+               "Take the row for one upload. Stale unless the high-water mark is unchanged and no claim is alive.",
              accept: [],
              require_atomic?: false,
              arguments: [
-               Builder.build_action_argument(:bytes, :integer, allow_nil?: false),
-               Builder.build_action_argument(:sequence_end, :integer, allow_nil?: false)
+               Builder.build_action_argument(:token, :string, allow_nil?: false),
+               Builder.build_action_argument(:lease_ms, :integer, allow_nil?: false)
              ],
-             changes: [
-               @bump_batch_count,
-               @bump_byte_count,
-               Builder.build_action_change(
-                 {Ash.Resource.Change.SetAttribute,
-                  attribute: :last_batch_at, value: &DateTime.utc_now/0}
-               ),
-               Builder.build_action_change(ClampSequenceHighWater)
-             ]
+             changes: [Builder.build_action_change(Changes.Claim)]
+           ),
+         {:ok, dsl_state} <-
+           Builder.add_new_action(dsl_state, :update, :commit,
+             description:
+               "Record an accepted batch and drop the claim. Stale unless the claim is still the caller's.",
+             accept: [],
+             require_atomic?: false,
+             arguments: [
+               Builder.build_action_argument(:token, :string, allow_nil?: false),
+               Builder.build_action_argument(:sequence_start, :integer, allow_nil?: false),
+               Builder.build_action_argument(:sequence_end, :integer, allow_nil?: false),
+               Builder.build_action_argument(:bytes, :integer, allow_nil?: false)
+             ],
+             changes: [Builder.build_action_change(Changes.Commit)]
+           ),
+         {:ok, dsl_state} <-
+           Builder.add_new_action(dsl_state, :update, :release,
+             description: "Drop the caller's claim without recording a batch.",
+             accept: [],
+             require_atomic?: false,
+             arguments: [Builder.build_action_argument(:token, :string, allow_nil?: false)],
+             changes: [Builder.build_action_change(Changes.Release)]
            ),
          {:ok, dsl_state} <-
            Builder.add_new_action(dsl_state, :read, :for_device_stream,
@@ -159,7 +174,12 @@ defmodule SootTelemetry.Resource.IngestSession.Transformers.Inject do
              args: [:device_id, :tenant_id, :stream_id, :stream_name, :opened_at]
            ),
          {:ok, dsl_state} <-
-           Builder.add_new_interface(dsl_state, :record_batch, args: [:bytes, :sequence_end]),
+           Builder.add_new_interface(dsl_state, :claim, args: [:token, :lease_ms]),
+         {:ok, dsl_state} <-
+           Builder.add_new_interface(dsl_state, :commit,
+             args: [:token, :sequence_start, :sequence_end, :bytes]
+           ),
+         {:ok, dsl_state} <- Builder.add_new_interface(dsl_state, :release, args: [:token]),
          {:ok, dsl_state} <-
            Builder.add_new_interface(dsl_state, :for_device_stream,
              args: [:device_id, :stream_id]

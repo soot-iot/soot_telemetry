@@ -48,30 +48,61 @@ defmodule SootTelemetry.IngestSessionTest do
     end
   end
 
-  describe "record_batch" do
-    test "advances batch_count, byte_count, sequence_high_water, last_batch_at", ctx do
-      {:ok, after_first} = IngestSession.record_batch(ctx.session, 64, 9, authorize?: false)
+  describe "claim / commit / release" do
+    defp stale?({:error, %{errors: errors}}),
+      do: Enum.any?(errors, &match?(%Ash.Error.Changes.StaleRecord{}, &1))
 
-      assert after_first.batch_count == 1
-      assert after_first.byte_count == 64
-      assert after_first.sequence_high_water == 9
-      assert after_first.last_batch_at != nil
+    defp stale?(_), do: false
 
-      {:ok, after_second} = IngestSession.record_batch(after_first, 32, 19, authorize?: false)
-      assert after_second.batch_count == 2
-      assert after_second.byte_count == 96
-      assert after_second.sequence_high_water == 19
+    test "claim marks the row and commit records the batch", ctx do
+      {:ok, claimed} = IngestSession.claim(ctx.session, "token-a", 60_000, authorize?: false)
+      assert claimed.claim_token == "token-a"
+      assert DateTime.compare(claimed.claim_expires_at, DateTime.utc_now()) == :gt
+      assert claimed.sequence_high_water == 0
+
+      {:ok, committed} = IngestSession.commit(claimed, "token-a", 5, 9, 64, authorize?: false)
+      assert committed.claim_token == nil
+      assert committed.claim_expires_at == nil
+      assert committed.last_sequence_start == 5
+      assert committed.sequence_high_water == 9
+      assert committed.batch_count == 1
+      assert committed.byte_count == 64
+      assert committed.last_batch_at != nil
     end
 
-    test "clamps high-water to its monotone maximum", ctx do
-      {:ok, advanced} = IngestSession.record_batch(ctx.session, 1, 100, authorize?: false)
-      assert advanced.sequence_high_water == 100
+    test "a live claim cannot be taken by someone else", ctx do
+      {:ok, _} = IngestSession.claim(ctx.session, "token-a", 60_000, authorize?: false)
+      assert stale?(IngestSession.claim(ctx.session, "token-b", 60_000, authorize?: false))
+    end
 
-      # An in-grace late batch reports an earlier sequence_end. The
-      # high-water must not regress.
-      {:ok, late} = IngestSession.record_batch(advanced, 1, 95, authorize?: false)
-      assert late.sequence_high_water == 100
-      assert late.batch_count == 2
+    test "an expired claim can", ctx do
+      {:ok, _} = IngestSession.claim(ctx.session, "token-a", 1, authorize?: false)
+      Process.sleep(5)
+      assert {:ok, taken} = IngestSession.claim(ctx.session, "token-b", 60_000, authorize?: false)
+      assert taken.claim_token == "token-b"
+
+      # ... and the first holder can no longer commit or release.
+      assert stale?(IngestSession.commit(taken, "token-a", 1, 3, 10, authorize?: false))
+      assert stale?(IngestSession.release(taken, "token-a", authorize?: false))
+    end
+
+    test "a claim taken from a stale read of the high-water mark is refused", ctx do
+      {:ok, claimed} = IngestSession.claim(ctx.session, "token-a", 60_000, authorize?: false)
+      {:ok, _} = IngestSession.commit(claimed, "token-a", 1, 3, 10, authorize?: false)
+
+      # `ctx.session` still says the mark is 0.
+      assert stale?(IngestSession.claim(ctx.session, "token-b", 60_000, authorize?: false))
+    end
+
+    test "release drops the claim and leaves the counters alone", ctx do
+      {:ok, claimed} = IngestSession.claim(ctx.session, "token-a", 60_000, authorize?: false)
+      {:ok, released} = IngestSession.release(claimed, "token-a", authorize?: false)
+
+      assert released.claim_token == nil
+      assert released.sequence_high_water == 0
+      assert released.last_sequence_start == nil
+      assert released.batch_count == 0
+      assert {:ok, _} = IngestSession.claim(released, "token-b", 60_000, authorize?: false)
     end
   end
 

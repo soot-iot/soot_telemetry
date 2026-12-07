@@ -53,7 +53,7 @@ defmodule SootTelemetry.StreamDslTest do
 
     test "server_fields includes only the server-set columns" do
       names = Vibration |> Info.server_fields() |> Enum.map(& &1.name)
-      assert names == [:ingest_ts, :tenant_id]
+      assert names == [:ingest_ts, :device_id, :tenant_id]
     end
 
     test "monotonic_field returns the unique flag-bearing field" do
@@ -115,6 +115,10 @@ defmodule SootTelemetry.StreamDslTest do
     defp verifier_message(name, body) do
       module = Module.concat(SootTelemetry.Test.DslRejected, name)
 
+      # The tenant-scope rules have their own tests; everything else is
+      # declared on a shared stream so only the rule under test trips.
+      body = if body =~ "tenant_scope", do: body, else: "tenant_scope :shared\n" <> body
+
       error =
         assert_raise Spark.Error.DslError, fn ->
           Code.compile_string("""
@@ -144,7 +148,7 @@ defmodule SootTelemetry.StreamDslTest do
         end
         """)
 
-      assert message =~ "only supported on :tenant_id and :ingest_ts"
+      assert message =~ "only supported on :tenant_id, :device_id and :ingest_ts"
     end
 
     test "server_set tenant_id with the wrong type" do
@@ -197,6 +201,107 @@ defmodule SootTelemetry.StreamDslTest do
       assert message =~ "only one field may be `monotonic: true`"
     end
 
+    test "a monotonic field that is not a device-supplied integer" do
+      float =
+        verifier_message(MonotonicFloat, """
+        name :monotonic_float
+        fields do
+          field :seq, :float64, monotonic: true
+        end
+        """)
+
+      assert float =~ "must be an integer column, :seq is :float64"
+
+      server =
+        verifier_message(MonotonicServer, """
+        name :monotonic_server
+        fields do
+          field :ts, :timestamp_us
+          field :ingest_ts, :timestamp_us, server_set: true, monotonic: true
+        end
+        """)
+
+      assert server =~ "cannot be `server_set: true`"
+    end
+
+    test "identity columns the device would supply" do
+      for column <- [:device_id, :tenant_id] do
+        message =
+          verifier_message(Module.concat(Identity, Macro.camelize(to_string(column))), """
+          name :identity_#{column}
+          fields do
+            field :ts, :timestamp_us, required: true
+            field #{inspect(column)}, :string
+          end
+          """)
+
+        assert message =~ "#{inspect(column)} must be declared `server_set: true`"
+      end
+    end
+
+    test "a per-tenant stream without a required server_set tenant_id" do
+      missing =
+        verifier_message(PerTenantMissing, """
+        name :per_tenant_missing
+        tenant_scope :per_tenant
+        fields do
+          field :ts, :timestamp_us, required: true
+        end
+        clickhouse do
+          order_by [:ts]
+        end
+        """)
+
+      assert missing =~
+               "must declare `field :tenant_id, :string, server_set: true, required: true`"
+
+      nullable =
+        verifier_message(PerTenantNullable, """
+        name :per_tenant_nullable
+        tenant_scope :per_tenant
+        fields do
+          field :ts, :timestamp_us, required: true
+          field :tenant_id, :string, server_set: true
+        end
+        """)
+
+      assert nullable =~
+               "must declare `field :tenant_id, :string, server_set: true, required: true`"
+    end
+
+    test "a per-tenant stream that does not sort by tenant first" do
+      for order_by <- ["[:ts, :tenant_id]", "[:ts]", "[]"] do
+        message =
+          verifier_message(Module.concat(PerTenantOrder, "N#{:erlang.phash2(order_by)}"), """
+          name :per_tenant_order
+          tenant_scope :per_tenant
+          fields do
+            field :ts, :timestamp_us, required: true
+            field :tenant_id, :string, server_set: true, required: true
+          end
+          clickhouse do
+            order_by #{order_by}
+          end
+          """)
+
+        assert message =~ "must list :tenant_id first in `order_by`"
+      end
+    end
+
+    test "a shared stream with a required tenant_id" do
+      message =
+        verifier_message(SharedRequiredTenant, """
+        name :shared_required_tenant
+        tenant_scope :shared
+        fields do
+          field :ts, :timestamp_us, required: true
+          field :tenant_id, :string, server_set: true, required: true
+        end
+        """)
+
+      assert message =~ ":tenant_id cannot be `required: true`"
+    end
+
     test "a duplicated field name" do
       message =
         verifier_message(Duplicate, """
@@ -229,14 +334,14 @@ defmodule SootTelemetry.StreamDslTest do
         name :order_nullable
         fields do
           field :ts, :timestamp_us, required: true
-          field :device_id, :string, dictionary: true
+          field :site, :string, dictionary: true
         end
         clickhouse do
-          order_by [:device_id, :ts]
+          order_by [:site, :ts]
         end
         """)
 
-      assert nullable =~ "order_by column :device_id must be declared `required: true`"
+      assert nullable =~ "order_by column :site must be declared `required: true`"
     end
 
     test "retention that cannot be turned into a TTL" do

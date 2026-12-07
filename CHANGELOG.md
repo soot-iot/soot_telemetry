@@ -6,6 +6,55 @@ the project adheres to semantic versioning.
 
 ## [Unreleased]
 
+### Changed — ingest contract (breaking)
+- The ingest plug decodes the Arrow body (new dependency:
+  `{:arrow, github: "lawik/arrow", branch: "main"}`) and validates it
+  against the schema descriptor before anything is written: column
+  names and types, `required` columns present and free of nulls, no
+  `server_set` columns, the `monotonic` column strictly increasing and
+  equal to `x-sequence-start` / `x-sequence-end` at its ends (or, with
+  no such column, a row count equal to the range). Failures are
+  `400 invalid_body` with a `code`; a malformed body is no longer a
+  `500 writer_error` from ClickHouse. New options `:max_rows`.
+- Replay protection is exact. The 16-sequence grace window is gone. An
+  exact retry of the last accepted batch is acknowledged with `204` and
+  not inserted again; a retry with the same start and a later end has
+  only its new rows inserted; any other batch at or below the
+  high-water mark is `409 sequence_regression`. Check-and-advance is a
+  claim taken with one conditional update on the `IngestSession` row;
+  a concurrent upload for the same (device, stream) gets the new
+  `503 upload_in_progress`. A failed write no longer advances anything.
+- Identity comes from the authenticated device, not the certificate or
+  the body. The plug reads `conn.assigns.soot_core_device` (option
+  `:device_assign`) and needs `:id`, `:tenant_id` and optionally
+  `:state` from it (`SootTelemetry.Ingest.Device`); it no longer
+  matches on `%AshPki.Plug.MTLS.Actor{}`, and resolves the certificate
+  through `SootCore.Plug.MTLS.Resolver` itself when only the mTLS plug
+  ran. `IngestSession.device_id` / `tenant_id`, the writer batch's
+  `:device_id` / `:tenant_id`, the rate-limit keys and the ClickHouse
+  `tenant_id` column now hold the `soot_core` device id and tenant id
+  (UUIDs) instead of the certificate id, certificate fingerprint and
+  SAN tenant slug.
+- `device_id` is a `server_set` column, like `tenant_id`. A field named
+  `:device_id` or `:tenant_id` that is not `server_set: true` no longer
+  compiles. Stream fingerprints change for every stream that declared
+  a device-supplied `device_id`.
+- `tenant_scope` is enforced. `:per_tenant` streams must declare
+  `field :tenant_id, :string, server_set: true, required: true` and
+  list `:tenant_id` first in `order_by`; devices without a tenant get
+  `403 tenant_required`. `:shared` streams accept any authenticated
+  device, cannot have a `required` `:tenant_id`, and are not subject to
+  the per-tenant rate limit.
+- A `monotonic` field must be a device-supplied integer column.
+- New error responses: `401 device_required` (was `mtls_required`),
+  `403 unknown_device`, `403 device_not_operational`,
+  `403 tenant_required`, `400 invalid_body`, `503 upload_in_progress`.
+- `IngestSession`: new attributes `last_sequence_start`, `claim_token`,
+  `claim_expires_at`; new actions `claim`, `commit`, `release`; the
+  `record_batch` action is removed.
+- Removed `SootTelemetry.Plug.Ingest.TenantSan`.
+- `mix sobelow` is aliased to `sobelow --config` so it can fail.
+
 ### Changed
 - Toolchain: Elixir 1.20.5 / OTP 29.1.3 (`elixir: "~> 1.18"`). Ash
   `~> 3.39`, spark `~> 2.7`, plug `~> 1.20`, ch `~> 0.9`, igniter
@@ -13,8 +62,8 @@ the project adheres to semantic versioning.
 - `SootTelemetry.Writer.ClickHouse` no longer sends a bare
   `INSERT … FORMAT ArrowStream`. The body is read through ClickHouse's
   `input()` function restricted to the device-supplied columns, and
-  `server_set` columns (`tenant_id`, `ingest_ts`) are filled from the
-  client certificate and the receive time. Previously nothing filled
+  `server_set` columns (`tenant_id`, `device_id`, `ingest_ts`) are
+  filled from the authenticated device and the receive time. Previously nothing filled
   them and a device could write its own `tenant_id`.
 - `SootTelemetry.Writer.batch/0` has a new required `:descriptor` key
   (the stored schema descriptor).
@@ -40,10 +89,9 @@ the project adheres to semantic versioning.
 - `ClickHouse.DDL` rendered the retention TTL as `ts + INTERVAL …` on a
   `DateTime64` column, which ClickHouse rejects; it is now
   `toDateTime(ts) + INTERVAL …`.
-- Docs for `server_set` and `monotonic` described behaviour (rejecting
-  device-sent columns, in-memory projection, column-based replay
-  protection) that was never implemented; they now describe what the
-  code does.
+- The docs for `server_set` and `monotonic` described behaviour
+  (rejecting device-sent columns, column-based replay protection) that
+  was not implemented. It is now.
 
 ### Added
 - `SootTelemetry.Writer.ClickHouse` — pass-through writer over the

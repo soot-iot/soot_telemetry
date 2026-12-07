@@ -2,13 +2,17 @@
 
 The backend telemetry layer of the Soot IoT framework: a Spark DSL for
 declaring Arrow-typed telemetry streams, schema fingerprints, the
-`POST /ingest/<stream>` plug devices upload batches to, a ClickHouse
-writer that forwards those batches, and a ClickHouse DDL generator.
+`POST /ingest/<stream>` plug devices upload batches to (which validates
+every batch against the schema and de-duplicates retries), a ClickHouse
+writer, and a ClickHouse DDL generator.
 
-Depends on [`ash_pki`](https://github.com/soot-iot/ash_pki) (mTLS plug +
-actor), [`soot_core`](https://github.com/soot-iot/soot_core) (tenant +
-device resources) and the [`ch`](https://hex.pm/packages/ch) ClickHouse
-driver. Targets Elixir 1.20 / OTP 29 (`~> 1.18` in `mix.exs`).
+Depends on [`ash_pki`](https://github.com/soot-iot/ash_pki) (mTLS
+plug), [`soot_core`](https://github.com/soot-iot/soot_core) (tenant +
+device resources, certificate → device resolver), the
+[`ch`](https://hex.pm/packages/ch) ClickHouse driver and the pure-Elixir
+[`arrow`](https://github.com/lawik/arrow) library (a git dependency
+until its 0.2 is on Hex). Targets Elixir 1.20 / OTP 29 (`~> 1.18` in
+`mix.exs`).
 
 ## DSL
 
@@ -26,7 +30,7 @@ defmodule MyApp.Telemetry.Vibration do
     fields do
       field :ts, :timestamp_us, required: true
       field :ingest_ts, :timestamp_us, server_set: true
-      field :device_id, :string, dictionary: true, required: true
+      field :device_id, :string, dictionary: true, server_set: true, required: true
       field :tenant_id, :string, dictionary: true, server_set: true, required: true
       field :axis_x, :float32
       field :axis_y, :float32
@@ -47,18 +51,33 @@ Field flags:
 
 | flag | effect |
 |------|--------|
-| `required: true` | non-nullable ClickHouse column; otherwise `Nullable(_)` |
+| `required: true` | non-nullable ClickHouse column (otherwise `Nullable(_)`); the device must send the column, without nulls |
 | `dictionary: true` | `LowCardinality(_)` column and a dictionary-encoding hint for the device. `:string` / `:binary` only |
-| `server_set: true` | the device does not send the column; the ClickHouse writer fills it. Supported on `:tenant_id` (tenant slug from the client certificate) and `:ingest_ts` (time the batch was received) |
-| `monotonic: true` | marks the column holding the per-device sequence number. Descriptive only — the server never reads it |
+| `server_set: true` | the device does not send the column (a batch that does is refused); the ClickHouse writer fills it. Supported on `:tenant_id` and `:device_id` (the authenticated device's tenant and id, as UUID strings) and `:ingest_ts` (time the batch was received) |
+| `monotonic: true` | the integer column holding the rows' per-(device, stream) sequence numbers. The ingest plug checks it against the `x-sequence-*` headers |
+
+`tenant_scope` says whose data the stream holds:
+
+* `:per_tenant` (default) — every row belongs to the tenant of the
+  device that wrote it. The stream must declare
+  `field :tenant_id, :string, server_set: true, required: true` and
+  list `:tenant_id` first in `order_by`. A device without a tenant is
+  refused (`403 tenant_required`), and the per-tenant rate limit
+  applies.
+* `:shared` — one data set across tenants. Any authenticated device may
+  write; `:tenant_id` is optional and, when declared, nullable; only the
+  per-device rate limit applies.
 
 A declaration is rejected at compile time when it cannot work:
-`server_set` on any other column, `dictionary` on a numeric column, an
-`order_by` column that is undeclared or not `required: true` (ClickHouse
-refuses nullable sorting keys), more than one `monotonic` field, a
-duplicated field name, or a `retention` that cannot be turned into a TTL
-(it must be a single `days:` / `months:` / `years:` pair, and needs a
-`:ts` column unless `clickhouse ttl` is set).
+`server_set` on any other column, a `:tenant_id` or `:device_id` field
+that is not `server_set` (identity never comes from the request body),
+a stream that breaks the `tenant_scope` rules above, `dictionary` on a
+numeric column, an `order_by` column that is undeclared or not
+`required: true` (ClickHouse refuses nullable sorting keys), more than
+one `monotonic` field or one that is not a device-supplied integer, a
+duplicated field name, or a `retention` that cannot be turned into a
+TTL (it must be a single `days:` / `months:` / `years:` pair, and needs
+a `:ts` column unless `clickhouse ttl` is set).
 
 `paused true` on the stream makes `SootTelemetry.Registry` register it
 paused.
@@ -76,16 +95,18 @@ is what devices receive in their contract bundle.
 * `SootTelemetry.StreamRow` — registered streams. Points at
   `current_schema_id`. Lifecycle: `:active` ⇄ `:paused`, terminal
   `:retired`.
-* `SootTelemetry.IngestSession` — per-(client certificate, stream)
-  sequence high-water + batch/byte counters. Used for the sequence
-  regression check and observability. Its `device_id` attribute holds
-  the certificate id, not a `soot_core` device id.
+* `SootTelemetry.IngestSession` — one row per (device, stream): the
+  start and end of the last accepted batch, the claim of an upload in
+  flight, and batch/byte counters. `device_id` and `tenant_id` are the
+  `soot_core` device and tenant ids.
 
 All three ship as ETS-backed defaults built from the
 `SootTelemetry.Resource.*` extensions; a deployment declares its own
 (e.g. AshPostgres-backed) modules with the same extension and points
 `config :soot_telemetry, stream_row: …, schema: …, ingest_session: …`
-at them.
+at them. The ingest session's `claim` / `commit` / `release` actions
+are conditional updates, so the data layer behind it must apply an
+update's filter and write in one statement (AshPostgres does).
 
 ## Registry
 
@@ -105,100 +126,161 @@ SootTelemetry.Registry.register_all([
 ## Ingest endpoint
 
 `SootTelemetry.Plug.Ingest` handles `POST /ingest/<stream>`. Mount it
-behind `AshPki.Plug.MTLS`, either forwarded so the stream is the
-remaining path segment (what `mix soot_telemetry.install` generates in a
-Phoenix router) or with a `stream_name` path parameter:
+behind the plugs that authenticate the device — `AshPki.Plug.MTLS` and
+`SootCore.Plug.MTLS.Resolver` for mTLS — either forwarded so the stream
+is the remaining path segment (what `mix soot_telemetry.install`
+generates in a Phoenix router) or with a `stream_name` path parameter:
 
 ```elixir
-# Phoenix router, in a scope piped through AshPki.Plug.MTLS
+# Phoenix router, in a scope piped through the two plugs above
 forward "/ingest", SootTelemetry.Plug.Ingest
 
 # Plug.Router
 forward "/ingest/:stream_name", to: Plug.Builder.compile([
   {AshPki.Plug.MTLS, [require_known_certificate: true]},
+  SootCore.Plug.MTLS.Resolver,
   SootTelemetry.Plug.Ingest
 ])
 ```
 
-Required headers:
+### Who is writing
+
+The plug reads the authenticated device from `conn.assigns` (key
+`:soot_core_device`, or the plug's `:device_assign` option) and needs
+only this from it (`SootTelemetry.Ingest.Device`):
+
+| key          | meaning |
+|--------------|---------|
+| `:id`        | stable device identity, a UUID string; must survive credential renewal |
+| `:tenant_id` | the device's tenant, a UUID string, or `nil` |
+| `:state`     | optional; when present it must be `:operational` |
+
+A `SootCore.Device` fits as it is, and so does any map another
+authentication plug assigns. When the default assign is missing but
+`AshPki.Plug.MTLS` ran, the plug runs `SootCore.Plug.MTLS.Resolver`
+itself, so a pipeline with only the mTLS plug works.
+
+The stored `device_id` and `tenant_id` columns, the sequence high-water
+mark and the rate limits are all keyed on that device. Renewing a
+certificate changes none of them.
+
+### Request
 
 | header                  | meaning                                                         |
 |-------------------------|-----------------------------------------------------------------|
 | `x-stream`              | stream name; must equal the stream in the URL path              |
-| `x-schema-fingerprint`  | must match the active schema's fingerprint (mismatch → 409 + hint URL) |
-| `x-sequence-start`      | first sequence number in the batch                              |
-| `x-sequence-end`        | last sequence number in the batch                               |
+| `x-schema-fingerprint`  | must match the stream's current schema fingerprint (mismatch → 409 + hint URL) |
+| `x-sequence-start`      | sequence number of the first row in the body                    |
+| `x-sequence-end`        | sequence number of the last row in the body                     |
 
-Response codes:
+The body is an Arrow IPC stream with the schema's device-supplied
+columns. It is decoded with the [`arrow`](https://github.com/lawik/arrow)
+library and checked in full before anything is written
+(`SootTelemetry.Ingest.Batch`):
+
+* every column is a declared, device-supplied field of the right Arrow
+  type; columns are matched by name, an optional column may be omitted,
+  `string` / `binary` columns may be dictionary-encoded;
+* `required` columns are present and contain no nulls;
+* a `server_set` column in the body is refused;
+* with a `monotonic` field, its column is strictly increasing, starts at
+  `x-sequence-start` and ends at `x-sequence-end` (gaps are fine);
+  without one, the body holds exactly `end - start + 1` rows;
+* at least one row.
+
+A body that fails gets `400 {"error": "invalid_body", "code": …}` with
+the offending column or the decoder's message, and never reaches
+ClickHouse. Codes: `invalid_arrow`, `unknown_column`,
+`server_set_column`, `duplicate_column`, `missing_column`,
+`column_type_mismatch`, `null_in_required_column`, `empty_batch`,
+`sequence_mismatch`, `row_count_mismatch`.
+
+Decoding is bounded: the body by `:max_body_bytes` (default 16 MiB),
+each Arrow message — also after LZ4/ZSTD decompression — by the same
+number, record batches by `:max_rows` (default 1,000,000); the body is
+read one message at a time and nothing decoded is retained.
+
+### Sequence numbers, retries and replays
+
+Per (device, stream) the server keeps the start and end of the last
+batch it accepted. For a batch `[start, end]`:
+
+| batch                                           | result |
+|-------------------------------------------------|--------|
+| first ever, or `start` above the stored end     | written, `204` |
+| same `start`, same `end` as the last batch      | `204`, nothing written (the device missed the response) |
+| same `start`, later `end`                       | only the rows above the stored end are written, `204` |
+| anything else at or below the stored end        | `409 sequence_regression` with `seen_high_water` |
+
+The decision and the write are tied together by a claim on the session
+row, taken with a single conditional update, so two copies of a batch
+arriving at once cannot both be inserted: the loser gets
+`503 upload_in_progress` (`retry-after: 1`). If the writer fails the
+claim is dropped, nothing is recorded and the device's retry is
+written. Rows can be stored twice in one case only: the node dies (or
+the insert outlives `:claim_lease_ms`, default 60 s) between the insert
+and the session update. See `SootTelemetry.Ingest.Sequence`.
+
+What a device must do:
+
+1. Number the rows of a stream with strictly increasing integers and
+   persist the last number used.
+2. Send `x-sequence-start` / `x-sequence-end` equal to the first and
+   last row's numbers (and fill the `monotonic` column with them).
+3. After a failed or unanswered upload, send again with the **same
+   start and the same rows under the same numbers**; later rows may be
+   appended. Do not renumber or drop rows from the front of a batch
+   that has been sent until a response for it arrives.
+4. On `409 sequence_regression`, continue numbering above
+   `seen_high_water`. On `503`, retry after `retry-after`.
+
+### Responses
 
 | status | when                                                      |
 |--------|-----------------------------------------------------------|
-| 204    | written                                                   |
-| 400    | malformed/missing headers, `x-stream` ≠ path, sequence inversion |
-| 401    | no mTLS actor                                             |
+| 204    | stored, by this request or by the earlier one it repeats  |
+| 400    | malformed/missing headers, `x-stream` ≠ path, sequence inversion, `invalid_body` |
+| 401    | `device_required`: no authenticated device on the connection |
+| 403    | `unknown_device` (valid certificate, no device), `device_not_operational`, `tenant_required` |
 | 404    | unknown stream                                            |
 | 405    | non-POST                                                  |
-| 409    | fingerprint mismatch *or* sequence regression past the grace window |
-| 413    | body exceeds `:max_body_bytes` (default 16 MiB)           |
+| 409    | `fingerprint_mismatch` or `sequence_regression`           |
+| 413    | body exceeds `:max_body_bytes`                            |
 | 423    | stream is paused or retired                               |
-| 429    | per-device or per-tenant rate-limit exhausted (with `retry-after`) |
-| 500    | writer error (including a body ClickHouse cannot parse) / no active schema |
+| 429    | per-device or per-tenant rate limit exhausted (with `retry-after`) |
+| 500    | `writer_error` (nothing recorded; retry) / `no_active_schema` |
+| 503    | `upload_in_progress` (with `retry-after`)                 |
 
-### What the server does with the body
-
-The body is an Arrow IPC stream. This library never decodes it and has
-no Arrow dependency: the plug checks headers and the certificate, then
-hands the bytes to the configured `SootTelemetry.Writer`.
+### Writing to ClickHouse
 
 `SootTelemetry.Writer.ClickHouse` (what `mix soot_telemetry.install`
 configures; the library default is the discarding `Writer.Noop`) sends
-one `INSERT` per request, with the body read through ClickHouse's
-`input()` table function:
+one `INSERT` per accepted batch, with the body read through ClickHouse's
+`input()` table function and the `server_set` columns added from the
+authenticated device and the receive time:
 
 ```sql
-INSERT INTO "telemetry_vibration" (`ts`, `device_id`, …, `ingest_ts`, `tenant_id`)
-SELECT `ts`, `device_id`, …, toDateTime64('2026-04-27 12:00:00.000000', 6, 'UTC'), 'acme'
-FROM input('`ts` DateTime64(6, \'UTC\'), `device_id` LowCardinality(String), …')
+INSERT INTO "telemetry_vibration" (`ts`, `axis_x`, …, `ingest_ts`, `device_id`, `tenant_id`)
+SELECT `ts`, `axis_x`, …, toDateTime64('2026-04-27 12:00:00.000000', 6, 'UTC'), '<device uuid>', '<tenant uuid>'
+FROM input('`ts` DateTime64(6, \'UTC\'), `axis_x` Nullable(Float32), …')
 FORMAT ArrowStream
 ```
 
-So ClickHouse, not Elixir, enforces the shape:
+Known limit:
 
-* `server_set` columns are filled from the certificate's tenant and the
-  receive time. If a device sends them anyway they are **ignored**, not
-  rejected — as is any other column the schema does not declare.
-* A declared column missing from the body becomes NULL (or the type
-  default when the column is not nullable).
-* A body that is not valid Arrow, or whose column types cannot be
-  converted, fails the insert and the device gets `500 writer_error`.
-
-Known limits, all of which would need the server to read the Arrow body:
-
-* The `x-sequence-*` headers are trusted. Nothing checks them against
-  the `monotonic` column or the number of rows in the body.
-* Sequence handling is a regression guard, not de-duplication. A batch
-  is refused only when it starts more than 16 below the highest
-  accepted `x-sequence-end`; a batch re-sent inside that window is
-  inserted again. The high-water mark is keyed on the certificate id
-  (it resets when a certificate is renewed) and is updated without a
-  lock, so two concurrent uploads from one device can both pass.
-* `required` is not enforced on the body: a required column that is
-  missing or NULL in the batch is stored as the type default (`''`,
-  `0`).
-* `device_id` is an ordinary device-supplied column; a device can write
-  any value into it. Only `tenant_id` is tied to the certificate.
-* A certificate with no tenant in its SAN is still accepted;
-  `tenant_id` is then NULL / empty.
+* Stream registration and ClickHouse DDL are not applied for you; see
+  "Registry" above and "Not implemented" below.
 
 ## Rate limiting
 
 Token-bucket, ETS-backed. Two bucket kinds:
 
 * `{:device_stream, device_id, stream_id}` — per-device cap.
-* `{:tenant_stream, tenant_id, stream_id}` — per-tenant aggregate cap.
+* `{:tenant_stream, tenant_id, stream_id}` — per-tenant aggregate cap,
+  on `tenant_scope :per_tenant` streams only.
 
-Both are checked per batch. Either rejection short-circuits the
-request. Configure in `config/runtime.exs`:
+Both are checked per batch, before the body is read. Either rejection
+short-circuits the request. Configure in `config/runtime.exs`:
 
 ```elixir
 config :soot_telemetry, :rate_limits,
@@ -239,8 +321,6 @@ sets the ClickHouse writer and `:clickhouse_url` in the host's config.
 
 ## Not implemented
 
-* Decoding or validating the Arrow body in Elixir (see the limits
-  above).
 * Applying DDL. `gen_migrations` writes a `.sql` file; running it, and
   running the `ALTER TABLE` statements from
   `alter_for_descriptor_change/3` on a schema change, is up to you.
@@ -258,7 +338,5 @@ mix test
 `test/soot_telemetry/writer/clickhouse_local_test.exs` needs that
 ClickHouse (`SOOT_TELEMETRY_TEST_CLICKHOUSE_URL` overrides
 `http://localhost:8123`); everything else runs without infrastructure.
-It inserts the Arrow IPC stream fixtures in `test/fixtures/arrow`,
-which are generated with the pure-Elixir
-[`arrow`](https://github.com/lawik/arrow) library devices use
-(`test/fixtures/arrow/generate.exs`).
+Request bodies in the tests are built with the same `arrow` library
+devices encode with (`test/support/arrow_body.ex`).

@@ -68,7 +68,9 @@ defmodule SootTelemetry.MixProject do
   defp aliases do
     [
       format: "format --migrate",
-      credo: "credo --strict"
+      credo: "credo --strict",
+      # Without --config sobelow ignores .sobelow-conf and always exits 0.
+      sobelow: "sobelow --config"
     ]
   end
 
@@ -81,6 +83,9 @@ defmodule SootTelemetry.MixProject do
       {:plug, "~> 1.20"},
       {:jason, "~> 1.4"},
       {:ch, "~> 0.9"},
+      # Pure-Elixir Arrow IPC, used to check request bodies before they
+      # are written. 0.2.0 is not on Hex yet.
+      {:arrow, github: "lawik/arrow", branch: "main"},
       {:igniter, "~> 0.9", optional: true},
 
       # Dev / test

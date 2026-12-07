@@ -10,7 +10,7 @@ defmodule SootTelemetry.Test.Fixtures.Vibration do
     fields do
       field :ts, :timestamp_us, required: true
       field :ingest_ts, :timestamp_us, server_set: true
-      field :device_id, :string, dictionary: true, required: true
+      field :device_id, :string, dictionary: true, server_set: true, required: true
       field :tenant_id, :string, dictionary: true, server_set: true, required: true
       field :axis_x, :float32
       field :axis_y, :float32
@@ -36,7 +36,7 @@ defmodule SootTelemetry.Test.Fixtures.AmbientA do
 
   telemetry_stream do
     name :ambient_a
-    tenant_scope(:per_tenant)
+    tenant_scope(:shared)
 
     fields do
       field :ts, :timestamp_us, required: true
@@ -55,7 +55,7 @@ defmodule SootTelemetry.Test.Fixtures.AmbientB do
 
   telemetry_stream do
     name :ambient_b
-    tenant_scope(:per_tenant)
+    tenant_scope(:shared)
 
     fields do
       field :ts, :timestamp_us, required: true
@@ -78,7 +78,7 @@ defmodule SootTelemetry.Test.Fixtures.Power do
 
     fields do
       field :ts, :timestamp_us, required: true
-      field :device_id, :string, dictionary: true, required: true
+      field :device_id, :string, dictionary: true, server_set: true, required: true
       field :tenant_id, :string, dictionary: true, server_set: true, required: true
       field :watts, :float32
       field :sequence, :uint64, monotonic: true
@@ -109,6 +109,7 @@ defmodule SootTelemetry.Test.Fixtures.AllTypes do
       field :ts, :date32, required: true
       field :ingest_ts, :timestamp_s, server_set: true
       field :tenant_id, :string, server_set: true
+      field :device_id, :string, dictionary: true, server_set: true
       field :i8, :int8
       field :i16, :int16
       field :i32, :int32

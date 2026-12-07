@@ -8,37 +8,39 @@ defmodule SootTelemetry.ClickHouse.Insert do
   columns a device may supply, and adds the server-owned columns in the
   `SELECT`:
 
-      INSERT INTO "telemetry_vibration" (`ts`, `axis_x`, `tenant_id`, `ingest_ts`)
-      SELECT `ts`, `axis_x`, 'acme', toDateTime64('2026-04-27 12:00:00.000000', 6, 'UTC')
+      INSERT INTO "telemetry_vibration" (`ts`, `axis_x`, `tenant_id`, `device_id`, `ingest_ts`)
+      SELECT `ts`, `axis_x`, '<tenant uuid>', '<device uuid>',
+             toDateTime64('2026-04-27 12:00:00.000000', 6, 'UTC')
       FROM input('`ts` DateTime64(6, \\'UTC\\'), `axis_x` Nullable(Float32)')
       FORMAT ArrowStream
 
-  Consequences:
+  `SootTelemetry.Plug.Ingest` has already checked the body against the
+  schema when the writer runs (`SootTelemetry.Ingest.Batch`), so what
+  follows is a second line of defence rather than the contract:
 
     * a `server_set` column present in the body is not part of the
-      `input()` structure, so ClickHouse ignores it — a device cannot
-      choose its own `tenant_id` or `ingest_ts`;
-    * any other column the schema does not declare is ignored the same
-      way;
-    * a declared column missing from the body is filled with NULL (or
-      the type default for a non-nullable column), per ClickHouse's
-      `input_format_arrow_allow_missing_columns` default.
+      `input()` structure, so ClickHouse does not read it — a body
+      cannot choose its own `tenant_id`, `device_id` or `ingest_ts`;
+    * an optional column missing from the body is filled with NULL, per
+      ClickHouse's `input_format_arrow_allow_missing_columns` default.
 
   Server-owned values are matched by column name; see
   `server_columns/0`.
   """
 
   alias SootTelemetry.ClickHouse.DDL
-  alias SootTelemetry.Stream.Field
+  alias SootTelemetry.Schema.Descriptor
 
   @server_columns %{
     "tenant_id" => :tenant_id,
+    "device_id" => :device_id,
     "ingest_ts" => :received_at
   }
 
   @typedoc "Values for the server-owned columns."
   @type server_values :: %{
           optional(:tenant_id) => String.t() | nil,
+          optional(:device_id) => String.t() | nil,
           optional(:received_at) => DateTime.t() | nil
         }
 
@@ -57,7 +59,7 @@ defmodule SootTelemetry.ClickHouse.Insert do
   @spec statement(String.t(), map(), server_values(), String.t()) ::
           {:ok, String.t()} | {:error, term()}
   def statement(quoted_table, descriptor, server_values, format) do
-    with {:ok, fields} <- fields(descriptor),
+    with {:ok, fields} <- Descriptor.fields(descriptor),
          {server, [_ | _] = client} <- Enum.split_with(fields, & &1.server_set) do
       server = Enum.filter(server, &Map.has_key?(@server_columns, &1.name))
       {:ok, render(quoted_table, client, server, server_values, format)}
@@ -83,58 +85,6 @@ defmodule SootTelemetry.ClickHouse.Insert do
       "SELECT #{Enum.join(selects, ", ")} " <>
       "FROM input(#{string_literal(structure)}) FORMAT #{format}"
   end
-
-  # ─── descriptor normalisation ──────────────────────────────────────────
-
-  # Descriptors arrive with atom keys/values (ETS data layer) or string
-  # keys/values (a JSON column). Names stay strings so a stored
-  # descriptor never has to exist as atoms in this VM.
-  defp fields(descriptor) do
-    case get(descriptor, :fields) do
-      [_ | _] = raw_fields -> normalise(raw_fields, [])
-      _ -> {:error, :invalid_descriptor}
-    end
-  end
-
-  defp normalise([], acc), do: {:ok, Enum.reverse(acc)}
-
-  defp normalise([raw | rest], acc) do
-    with {:ok, field} <- field(raw), do: normalise(rest, [field | acc])
-  end
-
-  defp field(raw) when is_map(raw) do
-    name = get(raw, :name)
-    type = known_type(get(raw, :type))
-
-    if name in [nil, ""] or is_nil(type) do
-      {:error, {:invalid_descriptor_field, raw}}
-    else
-      {:ok,
-       %{
-         name: to_string(name),
-         type: type,
-         required: get(raw, :required) == true,
-         dictionary: get(raw, :dictionary) == true,
-         server_set: get(raw, :server_set) == true
-       }}
-    end
-  end
-
-  defp field(raw), do: {:error, {:invalid_descriptor_field, raw}}
-
-  defp known_type(type) do
-    wanted = to_string(type)
-    Enum.find(Field.types(), &(Atom.to_string(&1) == wanted))
-  end
-
-  defp get(map, key) when is_map(map) do
-    case Map.fetch(map, key) do
-      {:ok, value} -> value
-      :error -> Map.get(map, Atom.to_string(key))
-    end
-  end
-
-  defp get(_, _), do: nil
 
   # ─── SQL rendering ─────────────────────────────────────────────────────
 

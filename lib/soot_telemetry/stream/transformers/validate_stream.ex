@@ -12,11 +12,23 @@ defmodule SootTelemetry.Stream.Transformers.ValidateStream do
 
     * field names are unique and at least one field is device-supplied;
     * `server_set: true` is only allowed on the columns the writer can
-      fill — `:tenant_id` (`:string`) and `:ingest_ts` (a timestamp);
+      fill — `:tenant_id` and `:device_id` (`:string`) and `:ingest_ts`
+      (a timestamp);
+    * a field named `:tenant_id` or `:device_id` must be
+      `server_set: true`: identity comes from the authenticated device,
+      never from the request body;
+    * a `tenant_scope :per_tenant` stream declares
+      `field :tenant_id, :string, server_set: true, required: true` and
+      lists `:tenant_id` first in `clickhouse order_by`, so every row
+      belongs to exactly one tenant and tenant-filtered reads use the
+      primary index; a `tenant_scope :shared` stream may declare
+      `:tenant_id`, but not as `required` (a device without a tenant
+      may write to it);
     * `dictionary: true` is only allowed on `:string` / `:binary`
       (ClickHouse refuses `LowCardinality` over small fixed-width types
       by default);
-    * at most one field is `monotonic: true`;
+    * at most one field is `monotonic: true`, and it is a
+      device-supplied integer column;
     * every `clickhouse order_by` column is a declared field with
       `required: true` (ClickHouse refuses nullable sorting keys by
       default);
@@ -32,7 +44,13 @@ defmodule SootTelemetry.Stream.Transformers.ValidateStream do
   alias Spark.Error.DslError
 
   @timestamp_types [:timestamp_us, :timestamp_ms, :timestamp_s]
-  @server_set_types %{tenant_id: [:string], ingest_ts: @timestamp_types}
+  @server_set_types %{
+    tenant_id: [:string],
+    device_id: [:string],
+    ingest_ts: @timestamp_types
+  }
+  @identity_fields [:tenant_id, :device_id]
+  @integer_types [:int8, :int16, :int32, :int64, :uint8, :uint16, :uint32, :uint64]
   @dictionary_types [:string, :binary]
   @retention_units [:days, :months, :years]
 
@@ -47,13 +65,16 @@ defmodule SootTelemetry.Stream.Transformers.ValidateStream do
     order_by = Transformer.get_option(dsl_state, [:telemetry_stream, :clickhouse], :order_by, [])
     ttl = Transformer.get_option(dsl_state, [:telemetry_stream, :clickhouse], :ttl)
     retention = Transformer.get_option(dsl_state, [:telemetry_stream], :retention, [])
+    scope = Transformer.get_option(dsl_state, [:telemetry_stream], :tenant_scope, :per_tenant)
 
     with :ok <- unique_names(fields, module),
          :ok <- client_fields(fields, module),
          :ok <- each(fields, &server_set(&1, module)),
+         :ok <- each(fields, &identity(&1, module)),
          :ok <- each(fields, &dictionary(&1, module)),
          :ok <- single_monotonic(fields, module),
-         :ok <- each(order_by, &order_by_column(&1, fields, module)) do
+         :ok <- each(order_by, &order_by_column(&1, fields, module)),
+         :ok <- tenant_scope(scope, fields, order_by, module) do
       retention(retention, ttl, fields, module)
     end
   end
@@ -106,11 +127,22 @@ defmodule SootTelemetry.Stream.Transformers.ValidateStream do
         error(
           module,
           [:fields, name],
-          "`server_set: true` is only supported on :tenant_id and :ingest_ts; " <>
+          "`server_set: true` is only supported on :tenant_id, :device_id and :ingest_ts; " <>
             "the writer has no value to put in #{inspect(name)}"
         )
     end
   end
+
+  defp identity(%{name: name, server_set: false}, module) when name in @identity_fields do
+    error(
+      module,
+      [:fields, name],
+      "#{inspect(name)} must be declared `server_set: true`: it is filled from the " <>
+        "authenticated device, and a value taken from the request body could be forged"
+    )
+  end
+
+  defp identity(_field, _module), do: :ok
 
   defp dictionary(%{dictionary: true, name: name, type: type}, module)
        when type not in @dictionary_types do
@@ -128,6 +160,62 @@ defmodule SootTelemetry.Stream.Transformers.ValidateStream do
     case Enum.filter(fields, & &1.monotonic) do
       [_, second | _] ->
         error(module, [:fields, second.name], "only one field may be `monotonic: true`")
+
+      [%{name: name, server_set: true}] ->
+        error(
+          module,
+          [:fields, name],
+          "the `monotonic: true` field carries the device's sequence numbers and " <>
+            "cannot be `server_set: true`"
+        )
+
+      [%{name: name, type: type}] when type not in @integer_types ->
+        error(
+          module,
+          [:fields, name],
+          "the `monotonic: true` field must be an integer column, " <>
+            "#{inspect(name)} is #{inspect(type)}"
+        )
+
+      _ ->
+        :ok
+    end
+  end
+
+  defp tenant_scope(:per_tenant, fields, order_by, module) do
+    case Enum.find(fields, &(&1.name == :tenant_id)) do
+      %{server_set: true, required: true} ->
+        if List.first(order_by) == :tenant_id do
+          :ok
+        else
+          error(
+            module,
+            [:clickhouse, :order_by],
+            "a `tenant_scope :per_tenant` stream must list :tenant_id first in `order_by`, " <>
+              "got #{inspect(order_by)}"
+          )
+        end
+
+      _ ->
+        error(
+          module,
+          [:fields],
+          "a `tenant_scope :per_tenant` stream must declare " <>
+            "`field :tenant_id, :string, server_set: true, required: true`; " <>
+            "use `tenant_scope :shared` for a stream that is not divided by tenant"
+        )
+    end
+  end
+
+  defp tenant_scope(:shared, fields, _order_by, module) do
+    case Enum.find(fields, &(&1.name == :tenant_id)) do
+      %{required: true} ->
+        error(
+          module,
+          [:fields, :tenant_id],
+          "a `tenant_scope :shared` stream accepts devices that have no tenant, so " <>
+            ":tenant_id cannot be `required: true`"
+        )
 
       _ ->
         :ok

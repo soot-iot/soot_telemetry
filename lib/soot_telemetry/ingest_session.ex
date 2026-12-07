@@ -2,9 +2,12 @@ defmodule SootTelemetry.IngestSession do
   @moduledoc """
   Default `IngestSession` resource shipped with `soot_telemetry`.
 
-  An open ingest connection (or the most recent batch from a device, in
-  the lean topology). Tracks the per-(device, stream) sequence high water
-  for replay protection plus byte/batch counters for observability.
+  One row per (device, stream): the start and end of the last batch
+  accepted from the device (`last_sequence_start`,
+  `sequence_high_water`), the claim an upload in flight holds on the
+  pair, and byte/batch counters. `SootTelemetry.Ingest.Sequence` reads
+  and writes it. `device_id` and `tenant_id` are the ids of the
+  authenticated device and its tenant, as `soot_core` knows them.
 
   Exists in the OLTP store alongside the rest of `soot_core` so operators
   can correlate it with device state without crossing into the OLAP

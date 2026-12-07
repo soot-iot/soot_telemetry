@@ -8,17 +8,22 @@ defmodule SootTelemetry.Stream.Field do
     * `dictionary: true` — a `LowCardinality` column in ClickHouse, and
       a hint to the device to dictionary-encode it. Strings and
       binaries only.
+    * `required: true` also means the device must send the column and
+      may not put a null in it; the ingest plug refuses a batch that
+      does.
     * `server_set: true` — the device does not send the column; the
       ClickHouse writer fills it in the `INSERT` (see
-      `SootTelemetry.ClickHouse.Insert`). A value a device sends for it
-      anyway is ignored, not rejected. Supported on `:tenant_id` (from
-      the client certificate) and `:ingest_ts` (the time the batch was
-      received).
-    * `monotonic: true` — marks the column that carries the
-      per-(device, stream) sequence number. It is part of the
-      descriptor so devices know which column to fill, but the server
-      never reads it: replay protection works on the `x-sequence-start`
-      / `x-sequence-end` request headers.
+      `SootTelemetry.ClickHouse.Insert`). A batch that carries such a
+      column is refused with a 400. Supported on `:tenant_id` and
+      `:device_id` (the authenticated device's tenant and id) and
+      `:ingest_ts` (the time the batch was received). A field named
+      `:tenant_id` or `:device_id` must be `server_set`.
+    * `monotonic: true` — marks the column that carries the rows'
+      per-(device, stream) sequence numbers; an integer column. The
+      ingest plug requires it to be present, strictly increasing, and
+      to start and end at the request's `x-sequence-start` /
+      `x-sequence-end`. A stream without one numbers its rows
+      implicitly from `x-sequence-start`.
   """
 
   defstruct [

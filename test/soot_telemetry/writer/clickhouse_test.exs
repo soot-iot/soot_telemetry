@@ -185,10 +185,10 @@ defmodule SootTelemetry.Writer.ClickHouseTest do
 
       assert call.statement ==
                "INSERT INTO \"telemetry_vibration\" " <>
-                 "(`ts`, `device_id`, `axis_x`, `axis_y`, `axis_z`, `sequence`, `ingest_ts`, `tenant_id`) " <>
-                 "SELECT `ts`, `device_id`, `axis_x`, `axis_y`, `axis_z`, `sequence`, " <>
-                 "toDateTime64('2026-04-27 12:00:00.123456', 6, 'UTC'), 'acme' " <>
-                 "FROM input('`ts` DateTime64(6, \\'UTC\\'), `device_id` LowCardinality(String), " <>
+                 "(`ts`, `axis_x`, `axis_y`, `axis_z`, `sequence`, `ingest_ts`, `device_id`, `tenant_id`) " <>
+                 "SELECT `ts`, `axis_x`, `axis_y`, `axis_z`, `sequence`, " <>
+                 "toDateTime64('2026-04-27 12:00:00.123456', 6, 'UTC'), 'device-fp', 'acme' " <>
+                 "FROM input('`ts` DateTime64(6, \\'UTC\\'), " <>
                  "`axis_x` Nullable(Float32), `axis_y` Nullable(Float32), `axis_z` Nullable(Float32), " <>
                  "`sequence` Nullable(UInt64)') FORMAT ArrowStream"
 

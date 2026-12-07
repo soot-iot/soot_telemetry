@@ -77,6 +77,7 @@ defmodule SootTelemetry.ClickHouse.DDLTest do
 
         telemetry_stream do
           name :explicit_ttl
+          tenant_scope(:shared)
           retention(years: 2)
 
           fields do

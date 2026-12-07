@@ -125,7 +125,7 @@ defmodule SootTelemetry.Writer.ClickHouse do
     Insert.statement(
       quote_table(table),
       Map.get(batch, :descriptor),
-      Map.take(batch, [:tenant_id, :received_at]),
+      Map.take(batch, [:tenant_id, :device_id, :received_at]),
       format
     )
   end

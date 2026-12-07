@@ -8,12 +8,11 @@ defmodule SootTelemetry.Actors do
       and reads (the `Registry`, the ClickHouse writer's stream
       lookup, the ingest plug's stream/schema metadata loads).
 
-    * `:ingest_session_writer` — bookkeeping writes against
-      `IngestSession` from the device ingest plug. This is a
-      transitional name; once the cross-library `MTLS.Resolver` lands
-      and resolves the cert to a `Device` actor (POLICY-SPEC §3.1),
-      session writes will use that Device-as-actor and this part
-      will be removed.
+    * `:ingest_session_writer` — the ingest plug's bookkeeping on
+      `IngestSession` (`SootTelemetry.Ingest.Sequence`): the sequence
+      high-water mark, upload claims and counters. These are the
+      server's records about a device, so they are written by this
+      part and not with the device as actor.
 
   See umbrella `soot/POLICY-SPEC.md` for the cross-library actor
   contract.

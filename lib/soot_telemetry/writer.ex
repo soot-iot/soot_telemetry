@@ -11,15 +11,23 @@ defmodule SootTelemetry.Writer do
   over the `ch` driver.
 
   The writer is invoked *after* the ingest plug has validated headers,
-  fingerprint, sequence, rate limits, and authorization. It is not
-  responsible for any of those concerns.
+  fingerprint, body, sequence, rate limits, and authorization. It is
+  not responsible for any of those concerns.
 
-  `:body` is the request body exactly as the device sent it; the plug
-  does not decode or validate it. `:descriptor` is the stored schema
-  descriptor (`SootTelemetry.Schema.descriptor`) the fingerprint was
-  matched against. `:device_id` is the client certificate's
-  fingerprint and `:tenant_id` the tenant slug from its SAN — both
-  come from the mTLS actor, never from the body.
+  `:body` is an Arrow IPC stream that passed
+  `SootTelemetry.Ingest.Batch.check/5` for `:descriptor`, the stored
+  schema descriptor (`SootTelemetry.Schema.descriptor`) the fingerprint
+  was matched against. It is the request body as the device sent it,
+  except for a retry that repeats rows the server already has: then it
+  is re-encoded without them, and `:sequence_start` is the first row
+  that is left. `:device_id` and `:tenant_id` are the authenticated
+  device's id and tenant id (`SootTelemetry.Ingest.Device`), never
+  values from the body; `:tenant_id` is `nil` for a device without a
+  tenant on a shared stream.
+
+  A writer must either store the whole batch and return `:ok`, or
+  return an error: on an error the plug answers 500 and the device
+  sends the batch again.
   """
 
   @type batch :: %{
@@ -29,7 +37,7 @@ defmodule SootTelemetry.Writer do
           required(:descriptor) => map(),
           required(:sequence_start) => non_neg_integer(),
           required(:sequence_end) => non_neg_integer(),
-          required(:device_id) => String.t() | nil,
+          required(:device_id) => String.t(),
           required(:tenant_id) => String.t() | nil,
           required(:received_at) => DateTime.t()
         }

@@ -1,71 +1,119 @@
 defmodule SootTelemetry.Plug.Ingest do
-  @sequence_grace_window 16
-
   @moduledoc """
   `POST /ingest/<stream>` — telemetry batch endpoint.
 
-  Mount behind `AshPki.Plug.MTLS`, either with a path parameter named
-  `stream_name` or forwarded so the stream is the one remaining path
-  segment (what `mix soot_telemetry.install` generates):
+  Mount it behind whatever authenticates the device. With mTLS that is
+  `AshPki.Plug.MTLS` followed by `SootCore.Plug.MTLS.Resolver`; the
+  stream is either a path parameter named `stream_name` or the one path
+  segment left after a `forward` (what `mix soot_telemetry.install`
+  generates):
 
-      # Phoenix router, inside a pipeline that runs AshPki.Plug.MTLS
+      # Phoenix router, inside a pipeline that runs the two plugs above
       forward "/ingest", SootTelemetry.Plug.Ingest
 
       # Plug.Router
       forward "/ingest/:stream_name", to: Plug.Builder.compile([
         {AshPki.Plug.MTLS, [require_known_certificate: true]},
+        SootCore.Plug.MTLS.Resolver,
         SootTelemetry.Plug.Ingest
       ])
 
-  ## Required headers
+  ## Who is writing
+
+  The plug takes the authenticated device from `conn.assigns` and needs
+  two things from it, an `:id` and a `:tenant_id`; see
+  `SootTelemetry.Ingest.Device` for the contract and for what happens
+  when only `AshPki.Plug.MTLS` ran. The `device_id` and `tenant_id`
+  columns of the stored rows, the sequence high-water mark and the rate
+  limits all come from that device, never from the request body.
+
+  A stream declared `tenant_scope :per_tenant` only accepts devices that
+  belong to a tenant (`403 tenant_required` otherwise). A `:shared`
+  stream accepts any authenticated device.
+
+  ## Request
+
+  Headers:
 
     * `x-stream`              — the stream name; must equal the stream
                                 in the URL path.
-    * `x-schema-fingerprint`  — must match the stream's active schema's
-                                fingerprint; otherwise the response is
-                                `409` with the expected fingerprint and
-                                a hint URL pointing the device at a
-                                contract-bundle re-fetch.
-    * `x-sequence-start`, `x-sequence-end` — non-negative integers,
-                                `end >= start`.
+    * `x-schema-fingerprint`  — must match the fingerprint of the
+                                stream's current schema; otherwise the
+                                response is `409` with the expected
+                                fingerprint and a hint to re-fetch the
+                                contract bundle.
+    * `x-sequence-start`, `x-sequence-end` — the sequence numbers of
+                                the first and last row in the body,
+                                non-negative integers, `end >= start`.
 
-  ## What is and is not checked
+  The body is an Arrow IPC stream holding the device-supplied columns
+  of the schema. It is decoded and checked in full before anything is
+  written — column names and types, no nulls in `required` columns, no
+  `server_set` columns, and agreement between the rows and the sequence
+  headers. `SootTelemetry.Ingest.Batch` lists every rule and its error
+  code. A body that fails is a `400 invalid_body`; it never reaches the
+  writer.
 
-  The plug works on headers and the client certificate only. The body
-  is read (up to `:max_body_bytes`, default 16 MiB) and handed to the
-  configured `SootTelemetry.Writer` unopened: the plug does not check
-  that it is Arrow, that its columns match the schema, or that the
-  `x-sequence-*` headers agree with any sequence column inside it.
-  With `SootTelemetry.Writer.ClickHouse`, ClickHouse parses the body
-  and a malformed one comes back as `500 writer_error`.
+  ## Sequence numbers, retries and replays
 
-  Sequence handling is a regression guard, not de-duplication: a batch
-  is refused with `409` when its `x-sequence-start` is more than
-  #{@sequence_grace_window} below the highest `x-sequence-end` accepted so far for the same
-  (client certificate, stream). A batch re-sent inside that window is
-  accepted and inserted again. The high-water mark is keyed on the
-  certificate id, so it starts over when a device's certificate is
-  renewed, and it is read and updated without a lock.
+  Per (device, stream) the server remembers the start and end of the
+  last batch it accepted. A batch that starts above that end is new and
+  is written. A batch with the same start is a retry: if it also has the
+  same end it is acknowledged with `204` and not written again; if it
+  ends later, only its rows above the stored end are written. Anything
+  else at or below the stored end is a `409 sequence_regression`
+  carrying `seen_high_water`. Two uploads of the same batch racing each
+  other cannot both be written: the second gets
+  `503 upload_in_progress`. `SootTelemetry.Ingest.Sequence` has the
+  details.
+
+  What this asks of a device:
+
+    * number rows per stream with strictly increasing integers, and
+      persist the last number it used;
+    * after a failed or unanswered upload, retry with the same
+      `x-sequence-start` and the same rows under the same numbers (more
+      rows may be appended), until it gets a response;
+    * on `409 sequence_regression`, continue numbering above
+      `seen_high_water`.
 
   ## Responses
 
-    * `204` — written; the per-(certificate, stream) `IngestSession`
-              counters are updated.
-    * `400` — required header missing or malformed, `x-stream` does not
-              match the path, or `x-sequence-end < x-sequence-start`.
-    * `401` — no mTLS actor on the conn.
+    * `204` — the batch is stored (now, or by an earlier request that
+              this one repeats).
+    * `400` — a header is missing or malformed, `x-stream` does not
+              match the path, `x-sequence-end < x-sequence-start`
+              (`error` names which), or the body failed validation
+              (`error: "invalid_body"`, with `code` and details).
+    * `401` — `device_required`: nothing on the connection identifies a
+              device.
+    * `403` — `unknown_device`: the client certificate is valid but
+              belongs to no device. `device_not_operational`: the
+              device is bootstrapped, quarantined or retired.
+              `tenant_required`: the device has no tenant and the
+              stream is per-tenant.
     * `404` — unknown stream name.
     * `405` — not a `POST`.
-    * `409` — fingerprint mismatch *or* sequence regression.
+    * `409` — `fingerprint_mismatch` or `sequence_regression`.
     * `413` — body larger than `:max_body_bytes`.
-    * `423` — stream paused or retired.
-    * `429` — per-device or per-tenant rate-limit exhausted
-              (`retry-after` set).
-    * `500` — writer error, or the stream has no active schema.
+    * `423` — stream paused or retired (`status` says which).
+    * `429` — a rate limit is exhausted (`retry-after` set).
+    * `500` — the writer failed (`writer_error`; nothing was recorded,
+              retry), or the stream has no schema.
+    * `503` — `upload_in_progress`: another upload from this device to
+              this stream is being written (`retry-after` set).
+
+  Error responses are JSON objects with an `error` code.
 
   ## Options
 
+    * `:device_assign` — the `conn.assigns` key holding the
+      authenticated device (default `:soot_core_device`).
     * `:max_body_bytes` — largest accepted body (default 16 MiB).
+    * `:max_rows` — most rows in one body (default 1,000,000).
+    * `:claim_lease_ms` — how long one upload may hold the (device,
+      stream) pair while its rows are being written (default 60 s);
+      keep it above the writer's timeout.
     * rate-limit overrides — see `SootTelemetry.RateLimiter.take/3`.
   """
 
@@ -73,7 +121,7 @@ defmodule SootTelemetry.Plug.Ingest do
   import Plug.Conn
   require Logger
 
-  alias AshPki.Plug.MTLS.Actor
+  alias SootTelemetry.Ingest.{Batch, Device, Sequence}
   alias SootTelemetry.{RateLimiter, Writer}
 
   @default_max_body_bytes 16 * 1024 * 1024
@@ -83,20 +131,20 @@ defmodule SootTelemetry.Plug.Ingest do
 
   @impl true
   def call(%Plug.Conn{method: "POST"} = conn, opts) do
-    with {:ok, %Actor{} = actor} <- fetch_actor(conn),
+    with {:ok, device} <- Device.fetch(conn, opts),
          {:ok, stream_name} <- stream_name(conn),
          {:ok, stream_atom} <- resolve_stream_name(stream_name),
          {:ok, stream} <- load_stream(stream_atom),
          :ok <- ensure_active(stream),
-         {:ok, schema} <- load_active_schema(stream),
+         :ok <- check_tenant_scope(stream, device),
+         {:ok, schema} <- load_current_schema(stream),
          :ok <- check_fingerprint(conn, schema),
          {:ok, seq_start, seq_end} <- read_sequence_headers(conn),
-         :ok <- check_sequence(actor, stream, seq_start),
-         :ok <- check_rate_limits(actor, stream, opts),
+         :ok <- check_rate_limits(device, stream, opts),
          {:ok, body} <- read_request_body(conn, opts),
-         :ok <- write_batch(body, stream, schema, actor, seq_start, seq_end) do
-      record_session(actor, stream, byte_size(body), seq_end)
-
+         {:ok, _summary} <- check_body(body, schema, seq_start, seq_end, opts),
+         {:ok, decision} <- Sequence.begin(device, stream, seq_start, seq_end, opts),
+         :ok <- store(decision, body, stream, schema, device, opts) do
       send_resp(conn, 204, "") |> halt()
     else
       {:error, reason} -> error_response(conn, reason)
@@ -132,9 +180,6 @@ defmodule SootTelemetry.Plug.Ingest do
     end
   end
 
-  defp fetch_actor(%Plug.Conn{assigns: %{ash_pki_actor: %Actor{} = actor}}), do: {:ok, actor}
-  defp fetch_actor(_), do: {:error, :missing_mtls_actor}
-
   defp resolve_stream_name(name) when is_binary(name) do
     {:ok, String.to_existing_atom(name)}
   rescue
@@ -151,7 +196,15 @@ defmodule SootTelemetry.Plug.Ingest do
   defp ensure_active(%{status: :active}), do: :ok
   defp ensure_active(%{status: status}), do: {:error, {:stream_unavailable, status}}
 
-  defp load_active_schema(%{current_schema_id: id}) do
+  # A per-tenant stream stores every row under the writing device's
+  # tenant, so a device without one has nowhere to write. A shared
+  # stream takes any authenticated device.
+  defp check_tenant_scope(%{tenant_scope: :per_tenant}, %Device{tenant_id: nil}),
+    do: {:error, :tenant_required}
+
+  defp check_tenant_scope(_stream, _device), do: :ok
+
+  defp load_current_schema(%{current_schema_id: id}) do
     case Ash.get(SootTelemetry.schema(), id, actor: registry_sync()) do
       {:ok, %_{} = schema} -> {:ok, schema}
       _ -> {:error, :no_active_schema}
@@ -184,6 +237,9 @@ defmodule SootTelemetry.Plug.Ingest do
     end
   end
 
+  # The high-water mark is kept in a signed 64-bit integer column.
+  @max_sequence 0x7FFF_FFFF_FFFF_FFFF
+
   defp parse_int_header(conn, name) do
     case header(conn, name) do
       nil ->
@@ -191,46 +247,36 @@ defmodule SootTelemetry.Plug.Ingest do
 
       raw ->
         case Integer.parse(raw) do
-          {n, ""} when n >= 0 -> {:ok, n}
+          {n, ""} when n >= 0 and n <= @max_sequence -> {:ok, n}
           _ -> {:error, {:invalid_header, name, raw}}
         end
     end
   end
 
-  defp check_sequence(actor, stream, seq_start) do
-    case SootTelemetry.ingest_session().for_device_stream(actor.certificate_id, stream.id,
-           actor: ingest_session_writer()
-         ) do
-      {:ok, %{sequence_high_water: high_water}}
-      when seq_start + @sequence_grace_window < high_water ->
-        {:error, {:sequence_regression, %{seen: high_water, got: seq_start}}}
-
-      _ ->
-        :ok
-    end
-  end
-
   # ─── rate limits ───────────────────────────────────────────────────────
 
-  defp check_rate_limits(actor, stream, opts) do
-    device_key = {:device_stream, actor.certificate_id, stream.id}
-    tenant_key = {:tenant_stream, tenant_id_from_actor(actor) || "no-tenant", stream.id}
-
-    with {:ok, _} <- RateLimiter.take(device_key, 1, opts),
-         {:ok, _} <- RateLimiter.take(tenant_key, 1, opts) do
+  defp check_rate_limits(device, stream, opts) do
+    with {:ok, _} <- RateLimiter.take({:device_stream, device.id, stream.id}, 1, opts),
+         {:ok, _} <- take_tenant_token(stream, device, opts) do
       :ok
     else
       {:rate_limited, %{retry_after_ms: ms}} -> {:error, {:rate_limited, ms}}
     end
   end
 
-  defp tenant_id_from_actor(actor),
-    do: SootTelemetry.Plug.Ingest.TenantSan.resolve(actor)
+  # The tenant bucket is the aggregate cap of one tenant on a
+  # per-tenant stream. A shared stream is not accounted by tenant.
+  defp take_tenant_token(%{tenant_scope: :per_tenant} = stream, %Device{tenant_id: tenant}, opts),
+    do: RateLimiter.take({:tenant_stream, tenant, stream.id}, 1, opts)
 
-  # ─── body + side effects ──────────────────────────────────────────────
+  defp take_tenant_token(_stream, _device, _opts), do: {:ok, :not_limited}
+
+  # ─── body ──────────────────────────────────────────────────────────────
+
+  defp max_body_bytes(opts), do: Keyword.get(opts, :max_body_bytes, @default_max_body_bytes)
 
   defp read_request_body(conn, opts) do
-    limit = Keyword.get(opts, :max_body_bytes, @default_max_body_bytes)
+    limit = max_body_bytes(opts)
 
     case Plug.Conn.read_body(conn, length: limit) do
       {:ok, body, _conn} when byte_size(body) <= limit -> {:ok, body}
@@ -240,7 +286,65 @@ defmodule SootTelemetry.Plug.Ingest do
     end
   end
 
-  defp write_batch(body, stream, schema, actor, seq_start, seq_end) do
+  defp batch_opts(opts) do
+    opts
+    |> Keyword.take([:max_rows])
+    |> Keyword.put(:max_message_bytes, max_body_bytes(opts))
+  end
+
+  defp check_body(body, schema, seq_start, seq_end, opts) do
+    case Batch.check(body, schema.descriptor, seq_start, seq_end, batch_opts(opts)) do
+      {:ok, summary} -> {:ok, summary}
+      {:error, :invalid_descriptor} -> {:error, :no_active_schema}
+      {:error, {:invalid_body, _, _}} = error -> error
+    end
+  end
+
+  # ─── storing ───────────────────────────────────────────────────────────
+
+  defp store(:duplicate, _body, _stream, _schema, _device, _opts), do: :ok
+
+  defp store({:write, claim}, body, stream, schema, device, opts) do
+    result =
+      try do
+        with {:ok, rows, seq_start} <- new_rows(claim, body, schema, opts) do
+          write_batch(rows, stream, schema, device, seq_start, claim.sequence_end)
+        end
+      rescue
+        exception ->
+          Sequence.release(claim)
+          reraise exception, __STACKTRACE__
+      end
+
+    case result do
+      :ok ->
+        # The rows are stored whether or not the session row could be
+        # advanced; `commit/2` logs when it could not.
+        _ = Sequence.commit(claim, byte_size(body))
+        :ok
+
+      {:error, _} = error ->
+        Sequence.release(claim)
+        error
+    end
+  end
+
+  # A retry that carries more rows than the batch it repeats: keep only
+  # the rows the server does not have yet.
+  defp new_rows(%{write_after: nil} = claim, body, _schema, _opts),
+    do: {:ok, body, claim.sequence_start}
+
+  defp new_rows(%{write_after: high_water} = claim, body, schema, opts) do
+    Batch.drop_through(
+      body,
+      schema.descriptor,
+      claim.sequence_start,
+      high_water,
+      batch_opts(opts)
+    )
+  end
+
+  defp write_batch(body, stream, schema, device, seq_start, seq_end) do
     case Writer.write(%{
            body: body,
            stream: stream.name,
@@ -248,8 +352,8 @@ defmodule SootTelemetry.Plug.Ingest do
            descriptor: schema.descriptor,
            sequence_start: seq_start,
            sequence_end: seq_end,
-           device_id: actor.fingerprint,
-           tenant_id: tenant_id_from_actor(actor),
+           device_id: device.id,
+           tenant_id: device.tenant_id,
            received_at: DateTime.utc_now()
          }) do
       :ok -> :ok
@@ -257,45 +361,7 @@ defmodule SootTelemetry.Plug.Ingest do
     end
   end
 
-  defp record_session(actor, stream, bytes, seq_end) do
-    session_module = SootTelemetry.ingest_session()
-    sys = ingest_session_writer()
-
-    case session_module.for_device_stream(actor.certificate_id, stream.id, actor: sys) do
-      {:ok, %_{} = session} ->
-        log_session_error(session_module.record_batch(session, bytes, seq_end, actor: sys))
-
-      _ ->
-        session_module.create(
-          actor.certificate_id,
-          tenant_id_from_actor(actor),
-          stream.id,
-          stream.name,
-          DateTime.utc_now(),
-          actor: sys
-        )
-        |> case do
-          {:ok, session} ->
-            log_session_error(session_module.record_batch(session, bytes, seq_end, actor: sys))
-
-          err ->
-            log_session_error(err)
-        end
-    end
-  end
-
   defp registry_sync, do: SootTelemetry.Actors.system(:registry_sync)
-  defp ingest_session_writer, do: SootTelemetry.Actors.system(:ingest_session_writer)
-
-  defp log_session_error({:ok, _} = ok), do: ok
-
-  defp log_session_error({:error, reason} = err) do
-    Logger.warning(fn ->
-      "soot_telemetry: IngestSession write failed: " <> inspect(reason)
-    end)
-
-    err
-  end
 
   # ─── responses ─────────────────────────────────────────────────────────
 
@@ -311,7 +377,22 @@ defmodule SootTelemetry.Plug.Ingest do
   end
 
   defp response_for(:method_not_allowed), do: {405, "method_not_allowed", [], %{}}
-  defp response_for(:missing_mtls_actor), do: {401, "mtls_required", [], %{}}
+  defp response_for(:unauthenticated), do: {401, "device_required", [], %{}}
+  defp response_for(:unknown_device), do: {403, "unknown_device", [], %{}}
+  defp response_for(:tenant_required), do: {403, "tenant_required", [], %{}}
+
+  defp response_for({:device_not_operational, state}),
+    do: {403, "device_not_operational", [], %{state: Atom.to_string(state)}}
+
+  defp response_for(:invalid_device) do
+    Logger.error(
+      "soot_telemetry: the device assigned to the connection does not meet the " <>
+        "SootTelemetry.Ingest.Device contract"
+    )
+
+    {500, "internal_error", [], %{}}
+  end
+
   defp response_for(:missing_stream_name), do: {400, "missing_stream_name", [], %{}}
 
   defp response_for({:stream_mismatch, from_path, from_header}),
@@ -343,8 +424,19 @@ defmodule SootTelemetry.Plug.Ingest do
   defp response_for(:sequence_end_before_start),
     do: {400, "sequence_end_before_start", [], %{}}
 
+  defp response_for({:invalid_body, code, details}),
+    do: {400, "invalid_body", [], Map.put(details, :code, code)}
+
   defp response_for({:sequence_regression, %{seen: seen, got: got}}),
     do: {409, "sequence_regression", [], %{seen_high_water: seen, batch_start: got}}
+
+  defp response_for(:upload_in_progress),
+    do: {503, "upload_in_progress", [{"retry-after", "1"}], %{}}
+
+  defp response_for({:session_error, reason}) do
+    Logger.error(fn -> "soot_telemetry: ingest session unavailable: " <> inspect(reason) end)
+    {500, "internal_error", [], %{}}
+  end
 
   defp response_for({:rate_limited, ms}),
     do: {429, "rate_limited", [{"retry-after", retry_after_seconds(ms)}], %{retry_after_ms: ms}}
