@@ -63,7 +63,12 @@ defmodule SootTelemetry.Ingest.DeviceTest do
 
   describe "fetch/2 behind AshPki.Plug.MTLS only" do
     setup do
-      on_exit(fn -> :ets.delete_all_objects(SootCore.Device) end)
+      # The ETS table only exists once a device has been written.
+      on_exit(fn ->
+        if :ets.whereis(SootCore.Device) != :undefined,
+          do: :ets.delete_all_objects(SootCore.Device)
+      end)
+
       :ok
     end
 
