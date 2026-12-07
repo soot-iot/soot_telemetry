@@ -14,7 +14,8 @@ defmodule SootTelemetry.Actors do
       server's records about a device, so they are written by this
       part and not with the device as actor.
 
-  See umbrella `soot/POLICY-SPEC.md` for the cross-library actor
+  See [POLICY-SPEC](https://github.com/soot-iot/soot/blob/main/docs/POLICY-SPEC.md)
+  in the `soot` repository for the cross-library actor
   contract.
   """
 

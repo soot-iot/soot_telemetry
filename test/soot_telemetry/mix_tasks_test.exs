@@ -94,11 +94,10 @@ defmodule SootTelemetry.MixTasksTest do
   describe "mix soot_telemetry.migrate (against ClickHouse)" do
     # The task creates tables under their default names, so it gets a
     # database of its own.
-    setup do
-      uri =
-        URI.parse(System.get_env("SOOT_TELEMETRY_TEST_CLICKHOUSE_URL", "http://localhost:8123"))
+    @describetag :clickhouse
 
-      conn_opts = [scheme: uri.scheme, hostname: uri.host, port: uri.port]
+    setup do
+      conn_opts = SootTelemetry.Test.ClickHouse.conn_opts!()
 
       database =
         "soot_telemetry_task_" <> (:crypto.strong_rand_bytes(5) |> Base.encode16(case: :lower))
@@ -109,7 +108,7 @@ defmodule SootTelemetry.MixTasksTest do
       writer = Application.get_env(:soot_telemetry, ClickHouse)
       url = Application.get_env(:soot_telemetry, :clickhouse_url)
       Application.put_env(:soot_telemetry, ClickHouse, database: database)
-      Application.put_env(:soot_telemetry, :clickhouse_url, URI.to_string(uri))
+      Application.put_env(:soot_telemetry, :clickhouse_url, SootTelemetry.Test.ClickHouse.url!())
       Application.put_env(:soot_telemetry, :streams, [Vibration, Power])
 
       on_exit(fn ->

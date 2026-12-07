@@ -2,12 +2,9 @@ defmodule SootTelemetry.Writer.ClickHouseLocalTest do
   @moduledoc """
   End-to-end tests against a real ClickHouse server.
 
-  ClickHouse is expected at `http://localhost:8123` (override with
-  `SOOT_TELEMETRY_TEST_CLICKHOUSE_URL`) with a `default_test` database:
-
-      docker run -d --rm --name soot-telemetry-ch -p 127.0.0.1:8123:8123 \\
-        -e CLICKHOUSE_DB=default_test -e CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT=1 \\
-        clickhouse/clickhouse-server:25.4-alpine
+  Tagged `:clickhouse`: they run only when
+  `SOOT_TELEMETRY_TEST_CLICKHOUSE_URL` names a server, which needs a
+  `default_test` database (see `SootTelemetry.Test.ClickHouse`).
 
   Each test creates its table from `SootTelemetry.ClickHouse.DDL` (so
   the generated DDL is proven to be accepted) and drops it afterwards.
@@ -16,6 +13,8 @@ defmodule SootTelemetry.Writer.ClickHouseLocalTest do
   """
 
   use ExUnit.Case, async: false
+
+  @moduletag :clickhouse
 
   import ExUnit.CaptureLog
   import SootTelemetry.Test.Ingest, only: [device: 0, headers: 2, post: 4, error: 1]
@@ -35,8 +34,7 @@ defmodule SootTelemetry.Writer.ClickHouseLocalTest do
   @received_at ~U[2026-04-27 12:30:00.250000Z]
 
   setup_all do
-    uri = URI.parse(System.get_env("SOOT_TELEMETRY_TEST_CLICKHOUSE_URL", "http://localhost:8123"))
-    conn_opts = [scheme: uri.scheme, hostname: uri.host, port: uri.port, database: @database]
+    conn_opts = SootTelemetry.Test.ClickHouse.conn_opts!() ++ [database: @database]
 
     start_supervised!(
       Supervisor.child_spec({Ch, conn_opts ++ [name: @admin, pool_size: 1]}, id: @admin)

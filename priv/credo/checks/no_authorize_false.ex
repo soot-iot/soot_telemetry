@@ -8,7 +8,8 @@ defmodule SootTelemetry.Credo.NoAuthorizeFalse do
   explicit actor (`SootTelemetry.Actors.system/1` or a caller-supplied
   Device / User actor).
 
-  See umbrella `soot/POLICY-SPEC.md` §7 for the policy.
+  See §7 of https://github.com/soot-iot/soot/blob/main/docs/POLICY-SPEC.md
+  for the policy.
   """
 
   use Credo.Check,

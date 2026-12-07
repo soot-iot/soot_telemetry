@@ -392,8 +392,9 @@ soot_telemetry`) sets a host application up from nothing:
   `<App>.IngestSession` on AshPostgres (tables `telemetry_schemas`,
   `telemetry_streams`, `telemetry_ingest_sessions`), the domain
   `<App>.Telemetry` that lists them (so `mix ash.codegen` sees them),
-  and registers all four in config; the queued migration is named
-  `install_soot_telemetry`, never `initialize`;
+  and registers all four in config; the one queued migration is named
+  `install_soot_telemetry` (never `initialize`) and also holds the
+  `soot_core` and `ash_pki` tables on a first install;
 * sets `config :ash, default_string_length_count: :codepoints` if unset;
 * generates `cpu` / `memory` / `disk` stream modules (plus
   `outdoor_temperature` with `--example`), lists them under `:streams`,
@@ -416,18 +417,21 @@ Then `mix ash.setup` and `mix soot_telemetry.migrate`.
 ## Tests
 
 ```sh
-docker run -d --rm --name soot-telemetry-ch -p 127.0.0.1:8123:8123 \
+mix test          # everything that needs no infrastructure
+
+docker run -d --rm --name soot-telemetry-ch -p 127.0.0.1:18123:8123 \
   -e CLICKHOUSE_DB=default_test -e CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT=1 \
   clickhouse/clickhouse-server:25.4-alpine
-mix test
+SOOT_TELEMETRY_TEST_CLICKHOUSE_URL=http://127.0.0.1:18123 mix test
 ```
 
 The writer, migrator and `mix soot_telemetry.migrate` tests
 (`test/soot_telemetry/writer/clickhouse_local_test.exs`,
-`clickhouse/migrator_test.exs`, `mix_tasks_test.exs`) need that
-ClickHouse, with a user allowed to create databases
-(`SOOT_TELEMETRY_TEST_CLICKHOUSE_URL` overrides
-`http://localhost:8123`); everything else runs without infrastructure.
+`clickhouse/migrator_test.exs`, `mix_tasks_test.exs`) are tagged
+`:clickhouse`. They create and drop tables and databases, so they run
+only when `SOOT_TELEMETRY_TEST_CLICKHOUSE_URL` names the server to use
+(with a user allowed to create databases); there is no default URL, and
+without the variable `mix test` says that it skips them. CI sets it.
 Request bodies in the tests are built with the same `arrow` library
 devices encode with (`test/support/arrow_body.ex`).
 

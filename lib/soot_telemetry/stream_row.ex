@@ -27,7 +27,7 @@ defmodule SootTelemetry.StreamRow do
     private? false
   end
 
-  # Default policies (POLICY-SPEC §4.1). `:registry_sync` covers
+  # Default policies (soot docs/POLICY-SPEC.md §4.1). `:registry_sync` covers
   # registry upserts and ingest-time stream metadata loads.
   policies do
     bypass actor_attribute_equals(:role, :admin) do

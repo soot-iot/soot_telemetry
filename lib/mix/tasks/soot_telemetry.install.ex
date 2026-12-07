@@ -62,7 +62,8 @@ defmodule Mix.Tasks.SootTelemetry.Install.Docs do
 
     Composed by `mix soot.install`; can also be run standalone.
 
-    See `GENERATOR-SPEC.md` in the `soot` package for the full design.
+    See [GENERATOR-SPEC](https://github.com/soot-iot/soot/blob/main/docs/GENERATOR-SPEC.md)
+    in the `soot` repository for the full design.
 
     ## Example
 
@@ -168,22 +169,25 @@ if Code.ensure_loaded?(Igniter) do
     # `ash_postgres.install` queues `mix ash.codegen initialize` every
     # time it is composed. Two installers doing that yield two migrations
     # called `initialize`, and Ecto refuses to run two migrations with
-    # one name. So `initialize` is taken out of the queued codegen, the
-    # names other installers queued are kept, and this installer's own
-    # name is added when it generated resources. One `ash.codegen` run
-    # then writes the migration for everything that is new.
+    # one name. So `initialize` is taken out of the queued codegen.
+    #
+    # `Ash.Igniter.codegen/2` chains the names it is given with `_and_`,
+    # which is undone here. One `ash.codegen` run writes one migration
+    # holding every pending table, so one name is queued: this
+    # installer's when it generated resources (it then stands in for
+    # `install_soot_core` and `install_ash_pki`), otherwise the names
+    # that were queued are left as they are. ash_pki and soot_core
+    # follow the same rule.
     defp name_codegen(igniter, generated?) do
       {codegen, others} = Enum.split_with(igniter.tasks, &match?({"ash.codegen", [_ | _]}, &1))
 
-      names =
+      queued =
         codegen
         |> Enum.flat_map(fn {_task, [name | _]} -> String.split(name, "_and_") end)
-        |> Enum.reject(&(&1 in ["initialize", @codegen_name]))
+        |> Enum.reject(&(&1 == "initialize"))
         |> Enum.uniq()
 
-      names = if generated?, do: names ++ [@codegen_name], else: names
-
-      case names do
+      case if(generated?, do: [@codegen_name], else: queued) do
         [] ->
           %{igniter | tasks: others}
 

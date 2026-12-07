@@ -35,6 +35,10 @@ jobs:
           --health-retries 20
           --health-start-period 10s
 
+    # Without this the tests tagged :clickhouse are skipped.
+    env:
+      SOOT_TELEMETRY_TEST_CLICKHOUSE_URL: http://127.0.0.1:8123
+
     steps:
       - uses: actions/checkout@v7
 

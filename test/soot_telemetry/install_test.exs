@@ -291,18 +291,25 @@ defmodule Mix.Tasks.SootTelemetry.InstallTest do
       |> assert_creates("lib/test/device.ex")
     end
 
-    test "queues one codegen named after the installers, never `initialize`" do
+    test "queues one codegen named after this installer, never `initialize` or a chain" do
       result =
         project_with_router()
         |> Igniter.add_task("ash.codegen", ["initialize"])
         |> Igniter.compose_task("soot_telemetry.install", [])
 
-      assert [{"ash.codegen", [name]}] =
+      assert [{"ash.codegen", ["install_soot_telemetry"]}] =
                Enum.filter(result.tasks, &match?({"ash.codegen", _}, &1))
+    end
 
-      names = String.split(name, "_and_")
-      assert "install_soot_telemetry" in names
-      refute "initialize" in names
+    test "queues its codegen when soot_core is already installed" do
+      result =
+        project_with_router()
+        |> Igniter.compose_task("soot_core.install", [])
+        |> apply_igniter!()
+        |> Igniter.compose_task("soot_telemetry.install", [])
+
+      assert [{"ash.codegen", ["install_soot_telemetry"]}] =
+               Enum.filter(result.tasks, &match?({"ash.codegen", _}, &1))
     end
 
     test "running it again queues no codegen and leaves the resources alone" do
@@ -312,10 +319,7 @@ defmodule Mix.Tasks.SootTelemetry.InstallTest do
         |> apply_igniter!()
         |> Igniter.compose_task("soot_telemetry.install", [])
 
-      refute Enum.any?(result.tasks, fn
-               {"ash.codegen", [name | _]} -> name =~ "install_soot_telemetry"
-               _ -> false
-             end)
+      assert Enum.filter(result.tasks, &match?({"ash.codegen", _}, &1)) == []
 
       assert_unchanged(result, "lib/test/telemetry_stream.ex")
       assert_unchanged(result, "lib/test/telemetry.ex")

@@ -6,6 +6,8 @@ defmodule SootTelemetry.ClickHouse.MigratorTest do
 
   use ExUnit.Case, async: false
 
+  @moduletag :clickhouse
+
   import ExUnit.CaptureLog
   import SootTelemetry.Test.Ingest, only: [device: 0, headers: 3, post: 4, error: 1]
 
@@ -112,8 +114,7 @@ defmodule SootTelemetry.ClickHouse.MigratorTest do
   end
 
   setup_all do
-    uri = URI.parse(System.get_env("SOOT_TELEMETRY_TEST_CLICKHOUSE_URL", "http://localhost:8123"))
-    conn_opts = [scheme: uri.scheme, hostname: uri.host, port: uri.port, database: @database]
+    conn_opts = SootTelemetry.Test.ClickHouse.conn_opts!() ++ [database: @database]
 
     start_supervised!(
       Supervisor.child_spec({Ch, conn_opts ++ [name: @admin, pool_size: 1]}, id: @admin)

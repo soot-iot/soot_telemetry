@@ -112,10 +112,11 @@ config :soot_telemetry, SootTelemetry.Writer.ClickHouse,
 CONFIG
 
 step "The installer's codegen: one migration, named, with every table"
-ls priv/repo/migrations/*install_soot_telemetry*.exs >/dev/null ||
-  fail "no migration named after install_soot_telemetry"
-if ls priv/repo/migrations | grep -q '_initialize'; then
-  fail "a migration named initialize was generated"
+# (plus the `_extensions_1` migration AshPostgres writes alongside it)
+ls priv/repo/migrations/*_install_soot_telemetry.exs >/dev/null ||
+  fail "no migration named install_soot_telemetry: $(ls priv/repo/migrations)"
+if ls priv/repo/migrations | grep -v -E '_install_soot_telemetry(_extensions_[0-9]+)?\.exs$'; then
+  fail "migrations not named after install_soot_telemetry"
 fi
 for table in telemetry_schemas telemetry_streams telemetry_ingest_sessions \
   tenants devices certificate_authorities certificates; do

@@ -17,7 +17,14 @@ the project adheres to semantic versioning.
   `:device_mtls` pipeline), works on a bare application run directly
   (`:ash_postgres` is added and fetched), sets
   `default_string_length_count`, and queues one `ash.codegen` named
-  `install_soot_telemetry` instead of `initialize`.
+  `install_soot_telemetry` instead of `initialize`. That one migration
+  also holds the `soot_core` and `ash_pki` tables when those installers
+  generated their resources in the same run (their `install_soot_core`
+  / `install_ash_pki` are replaced, not chained with `_and_`).
+- The tests against a real ClickHouse are tagged `:clickhouse` and run
+  only when `SOOT_TELEMETRY_TEST_CLICKHOUSE_URL` is set. The default
+  used to be `http://localhost:8123`, so a plain `mix test` created
+  tables in whatever ClickHouse was listening there.
 - It no longer creates `priv/migrations/clickhouse/.gitkeep`.
 - `simple_sat` is a regular dependency.
 
