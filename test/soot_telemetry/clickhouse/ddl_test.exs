@@ -121,6 +121,7 @@ defmodule SootTelemetry.ClickHouse.DDLTest do
 
       assert sql =~ "    ts Date,"
       assert sql =~ "TTL ts + INTERVAL 30 DAY"
+
       assert sql =~
                "SETTINGS index_granularity = 4096, non_replicated_deduplication_window = 10000;"
     end

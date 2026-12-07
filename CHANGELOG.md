@@ -6,6 +6,49 @@ the project adheres to semantic versioning.
 
 ## [Unreleased]
 
+### Changed — installer (breaking)
+- `mix soot_telemetry.install` generates AshPostgres-backed
+  `<App>.TelemetrySchema`, `<App>.TelemetryStream` and
+  `<App>.IngestSession` plus the domain `<App>.Telemetry` listing them,
+  and registers them under `config :soot_telemetry, schema:,
+  stream_row:, ingest_session:`. It no longer registers
+  `SootTelemetry.Domain` (ETS resources, no migrations) in the host.
+- It composes `soot_core.install` (Repo, device and PKI resources,
+  `:device_mtls` pipeline), works on a bare application run directly
+  (`:ash_postgres` is added and fetched), sets
+  `default_string_length_count`, and queues one `ash.codegen` named
+  `install_soot_telemetry` instead of `initialize`.
+- It no longer creates `priv/migrations/clickhouse/.gitkeep`.
+- `simple_sat` is a regular dependency.
+
+### Changed — sequence claim and stored atoms
+- `SootTelemetry.Ingest.Sequence` takes its node-local lock only for
+  `Ash.DataLayer.Ets`. On any other data layer the conditional update is
+  the whole mechanism, which is what makes it correct across nodes.
+- Stream `name` / `module` and the `stream_name` of schemas and
+  sessions are `:atom` attributes with `unsafe_to_atom?: true`: rows of
+  a stream whose module the VM has not loaded (or that was deleted)
+  failed to load from Postgres with `cannot load "x" as type
+  Ash.Type.Atom`.
+
+### Added — idempotent ClickHouse inserts
+- `SootTelemetry.Writer.ClickHouse` sends an
+  `insert_deduplication_token` per batch (device, stream, fingerprint,
+  sequence range, body digest), so a batch re-inserted after a crash
+  between insert and session commit, or after an insert outlived its
+  claim, is stored once.
+- Generated DDL for non-replicated `*MergeTree` engines carries
+  `SETTINGS non_replicated_deduplication_window = 10000` (override via
+  `clickhouse settings`); the migrator adds the setting to existing
+  plain MergeTree tables that lack it. `DDL.settings/1`,
+  `DDL.deduplication_window/1`.
+
+### Added — generated-app integration test
+- `test/integration/generated_app.sh` and a `generated-app` CI job:
+  bare app, installer, Postgres migration, ClickHouse migrate, enrolled
+  devices uploading Arrow batches through the plugs, concurrency on
+  real Postgres, retried inserts on real ClickHouse, a restart.
+
 ### Changed — ingest contract (breaking)
 - The ingest plug decodes the Arrow body (new dependency:
   `{:arrow, github: "lawik/arrow", branch: "main"}`) and validates it

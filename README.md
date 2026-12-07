@@ -106,7 +106,8 @@ All three ship as ETS-backed defaults built from the
 `SootTelemetry.Resource.*` extensions; a deployment declares its own
 (e.g. AshPostgres-backed) modules with the same extension and points
 `config :soot_telemetry, stream_row: …, schema: …, ingest_session: …`
-at them. The ingest session's `claim` / `commit` / `release` actions
+at them (`mix soot_telemetry.install` generates all three, see "Mix
+tasks"). The ingest session's `claim` / `commit` / `release` actions
 are conditional updates, so the data layer behind it must apply an
 update's filter and write in one statement (AshPostgres does).
 
@@ -126,12 +127,14 @@ Three steps, in this order on every deploy:
    For each configured stream it compares the declaration with the
    table as it exists and creates the table, adds missing columns
    (`ALTER TABLE … ADD COLUMN IF NOT EXISTS`) or updates the TTL
-   (`MODIFY TTL` / `REMOVE TTL`). It is derived from the live table, so
+   (`MODIFY TTL` / `REMOVE TTL`), and gives a plain `MergeTree` table
+   that has none a deduplication log (`MODIFY SETTING
+   non_replicated_deduplication_window`). It is derived from the live table, so
    running it again does nothing. Changes that adding cannot make — a
    removed or retyped column, a different `order_by` — are reported per
    stream and left for you; that stream is not touched and the task
-   exits non-zero. The engine, `partition_by` and `settings` of an
-   existing table are not compared.
+   exits non-zero. The engine, `partition_by` and other `settings` of
+   an existing table are not compared.
 
 3. **Register at boot**: put `SootTelemetry.Registry` in your
    supervision tree after the Repo.
@@ -256,9 +259,30 @@ row, taken with a single conditional update, so two copies of a batch
 arriving at once cannot both be inserted: the loser gets
 `503 upload_in_progress` (`retry-after: 1`). If the writer fails the
 claim is dropped, nothing is recorded and the device's retry is
-written. Rows can be stored twice in one case only: the node dies (or
-the insert outlives `:claim_lease_ms`, default 60 s) between the insert
-and the session update. See `SootTelemetry.Ingest.Sequence`.
+written.
+
+On Postgres the conditional update is the whole mechanism (`UPDATE …
+WHERE` the row is as the caller read it and unclaimed), so it holds
+across any number of nodes on one database; no lock is involved. Only
+the ETS default, which cannot do that atomically, adds a node-local
+lock.
+
+One window is left open by the claim: the node dies between the
+ClickHouse insert and the session update, or the insert outlives
+`:claim_lease_ms` (default 60 s). The device's retry is then inserted a
+second time. The ClickHouse writer closes it on the store's side: every
+insert carries an `insert_deduplication_token` derived from device,
+stream, sequence range and a digest of the body, and ClickHouse drops an
+insert whose token it has seen. That needs a table with a deduplication
+log: a `Replicated*MergeTree`, or a plain `MergeTree` with
+`non_replicated_deduplication_window`, which the generated DDL sets to
+10 000 inserts (declare the setting under `clickhouse settings` for
+another value) and `mix soot_telemetry.migrate` adds to existing tables.
+Rows can still be stored twice when the retry is not byte-identical
+(rows appended, or re-encoded), when more inserts than the window holds
+reached the table in between, or with a custom writer or an engine
+without deduplication. See `SootTelemetry.Ingest.Sequence` and
+`SootTelemetry.Writer.ClickHouse`.
 
 What a device must do:
 
@@ -357,12 +381,29 @@ Both default to the streams in `config :soot_telemetry, streams:`.
 the `CREATE TABLE` statements to a file, for review or for a deployment
 that applies SQL with its own tooling.
 
-`mix soot_telemetry.install` (Igniter) registers `SootTelemetry.Domain`,
-generates `cpu` / `memory` / `disk` stream modules (plus
-`outdoor_temperature` with `--example`), lists them under `:streams`,
-adds `SootTelemetry.Registry` to the application's children, mounts the
-ingest route, and sets the ClickHouse writer and `:clickhouse_url` in
-the host's config.
+`mix soot_telemetry.install` (Igniter; also `mix igniter.install
+soot_telemetry`) sets a host application up from nothing:
+
+* composes `soot_core.install` (and through it `ash_pki.install` and
+  `ash_postgres.install`; `:ash_postgres` is added and fetched if the
+  project lacks it): Repo, device and PKI resources, the `:device_mtls`
+  router pipeline;
+* generates `<App>.TelemetrySchema`, `<App>.TelemetryStream` and
+  `<App>.IngestSession` on AshPostgres (tables `telemetry_schemas`,
+  `telemetry_streams`, `telemetry_ingest_sessions`), the domain
+  `<App>.Telemetry` that lists them (so `mix ash.codegen` sees them),
+  and registers all four in config; the queued migration is named
+  `install_soot_telemetry`, never `initialize`;
+* sets `config :ash, default_string_length_count: :codepoints` if unset;
+* generates `cpu` / `memory` / `disk` stream modules (plus
+  `outdoor_temperature` with `--example`), lists them under `:streams`,
+  adds `SootTelemetry.Registry` to the application's children after the
+  Repo;
+* mounts `forward "/ingest", SootTelemetry.Plug.Ingest` in the
+  `:device_mtls` scope when the project has a Phoenix router;
+* sets the ClickHouse writer and `:clickhouse_url` in the host's config.
+
+Then `mix ash.setup` and `mix soot_telemetry.migrate`.
 
 ## Out of scope
 
@@ -389,3 +430,21 @@ ClickHouse, with a user allowed to create databases
 `http://localhost:8123`); everything else runs without infrastructure.
 Request bodies in the tests are built with the same `arrow` library
 devices encode with (`test/support/arrow_body.ex`).
+
+`test/integration/generated_app.sh` (its own CI job) proves the
+installer and the Postgres side, which the unit tests run on ETS:
+
+```sh
+DATABASE_URL=ecto://postgres:postgres@127.0.0.1:5432/soot_telemetry_generated_app \
+CLICKHOUSE_URL=http://127.0.0.1:8123 test/integration/generated_app.sh
+```
+
+It generates a bare application, runs the installer, the Postgres
+migration and `mix soot_telemetry.migrate`, enrolls devices through
+`SootCore.Plug.Enroll` and uploads Arrow batches through the mTLS,
+resolver and ingest plugs into ClickHouse; then the session claim as a
+conditional `UPDATE` (30 concurrent claims, one winner), concurrent
+uploads of the same and of different batches (one insert each), an
+insert whose answer is lost and one that outlives its claim (ClickHouse
+keeps one copy), and a second BEAM that reads rows of a stream it has
+never loaded.

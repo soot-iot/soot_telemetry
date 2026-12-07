@@ -27,10 +27,19 @@ defmodule SootTelemetry.Resource.Schema.Transformers.Inject do
     Transformer.get_option(dsl_state, [:resource], :domain)
   end
 
+  # `unsafe_to_atom?` on stream names and modules: they are stored as
+  # text, and Ash turns stored text back into an atom only if the atom
+  # already exists. In a VM that has not loaded the stream module yet
+  # (lazy code loading, or a row whose module was since deleted) it
+  # does not, and the whole read fails. These rows are written by
+  # `SootTelemetry.Registry` and by admins, never from device input, so
+  # the atoms a table can produce are bounded by the streams that were
+  # registered.
   defp add_attributes(dsl_state) do
     with {:ok, dsl_state} <- ensure_uuid_primary_key(dsl_state),
          {:ok, dsl_state} <-
            Builder.add_new_attribute(dsl_state, :stream_name, :atom,
+             constraints: [unsafe_to_atom?: true],
              allow_nil?: false,
              public?: true
            ),

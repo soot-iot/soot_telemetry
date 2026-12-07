@@ -2,7 +2,7 @@ defmodule Mix.Tasks.SootTelemetry.Install.Docs do
   @moduledoc false
 
   def short_doc do
-    "Installs soot_telemetry: registers domain, plants default streams (cpu/memory/disk), registers them at boot, wires /ingest"
+    "Installs soot_telemetry: generates Postgres resources and their domain, plants default streams (cpu/memory/disk), registers them at boot, wires /ingest"
   end
 
   def example do
@@ -13,10 +13,30 @@ defmodule Mix.Tasks.SootTelemetry.Install.Docs do
     """
     #{short_doc()}
 
-    `SootTelemetry.Domain` ships its `Schema`, `StreamRow`, and
-    `IngestSession` resources as concrete library modules. The
-    installer registers that domain in the operator's `:ash_domains`
-    config rather than generating empty copies.
+    The library's own `SootTelemetry.Schema`, `SootTelemetry.StreamRow` and
+    `SootTelemetry.IngestSession` run on `Ash.DataLayer.Ets`, which loses
+    everything on restart. An application owns them on Postgres instead:
+
+      * composes `soot_core.install` (which composes `ash_pki.install`
+        and `ash_postgres.install`): the Repo, the device and PKI
+        resources the ingest endpoint authenticates against, and the
+        `:device_mtls` router pipeline. Run directly in a project
+        without `:ash_postgres`, the dependency is added and fetched
+        on the way;
+      * generates three AshPostgres-backed resources under `lib/<app>/`:
+
+          * `<App>.TelemetrySchema` — table `telemetry_schemas`
+          * `<App>.TelemetryStream` — table `telemetry_streams`
+          * `<App>.IngestSession`   — table `telemetry_ingest_sessions`
+
+        and registers them under `config :soot_telemetry, schema:,
+        stream_row:, ingest_session:`;
+      * generates the domain `<App>.Telemetry` listing those three and
+        registers it in `:ash_domains`, so that `mix ash.codegen` finds
+        them. The migration it queues is named `install_soot_telemetry`;
+      * sets `config :ash, default_string_length_count: :codepoints` if
+        unset. A policy SAT solver (`:simple_sat`) comes with
+        `:soot_telemetry` itself.
 
     Stream **DSL modules** (`use SootTelemetry.Stream.Definition`) are operator-
     owned because they encode each operator's specific schema choices.
@@ -74,44 +94,274 @@ if Code.ensure_loaded?(Igniter) do
         group: :soot,
         example: __MODULE__.Docs.example(),
         only: nil,
-        composes: [],
+        # Honoured by `mix igniter.install soot_telemetry` only; see
+        # `compose_soot_core/1` for a direct `mix soot_telemetry.install`.
+        installs: [{:ash_postgres, "~> 2.6"}],
+        composes: ["soot_core.install"],
         schema: [example: :boolean, yes: :boolean],
         defaults: [example: false, yes: false],
         aliases: [y: :yes, e: :example]
       }
     end
 
+    @resource_keys [:schema, :stream_row, :ingest_session]
+    @codegen_name "install_soot_telemetry"
+
     @impl Igniter.Mix.Task
     def igniter(igniter) do
       options = igniter.args.options
+      {igniter, missing} = missing_resources(igniter)
 
       igniter
       |> Igniter.Project.Formatter.import_dep(:soot_telemetry)
+      |> configure_string_length_count()
+      |> compose_soot_core()
+      |> name_codegen(missing != [])
+      |> generate_consumer_resources()
+      |> generate_domain()
       |> register_domain()
+      |> register_consumer_resources()
       |> generate_default_streams()
       |> maybe_generate_example_stream(options)
       |> configure_streams(options)
       |> register_streams_at_boot()
       |> mount_ingest_route()
-      |> create_clickhouse_migrations_dir()
       |> configure_writer()
       |> configure_clickhouse_url()
       |> note_next_steps(options)
     end
 
+    # Ash >= 3.39 refuses to compile a resource until the application
+    # has chosen how string lengths are counted, and a dependency's
+    # config is not inherited. A value the host already set is kept.
+    defp configure_string_length_count(igniter) do
+      Igniter.Project.Config.configure_new(
+        igniter,
+        "config.exs",
+        :ash,
+        [:default_string_length_count],
+        :codepoints
+      )
+    end
+
+    # The ingest endpoint authenticates soot_core devices by their
+    # ash_pki certificates and is mounted in the `:device_mtls` pipeline,
+    # and the generated resources need a Repo. `soot_core.install` sets
+    # up all of that (composing `ash_pki.install`, which adds and fetches
+    # `:ash_postgres` when the project does not have it, and
+    # `ash_postgres.install`). All three are idempotent, so it does not
+    # matter whether `mix soot.install` already ran them.
+    defp compose_soot_core(igniter) do
+      argv = if igniter.args.options[:yes], do: ["--yes"], else: []
+      Igniter.compose_task(igniter, "soot_core.install", argv)
+    end
+
+    defp missing_resources(igniter) do
+      Enum.reduce(@resource_keys, {igniter, []}, fn key, {igniter, missing} ->
+        {exists?, igniter} =
+          Igniter.Project.Module.module_exists(igniter, consumer_module_name(igniter, key))
+
+        {igniter, if(exists?, do: missing, else: [key | missing])}
+      end)
+    end
+
+    # `ash_postgres.install` queues `mix ash.codegen initialize` every
+    # time it is composed. Two installers doing that yield two migrations
+    # called `initialize`, and Ecto refuses to run two migrations with
+    # one name. So `initialize` is taken out of the queued codegen, the
+    # names other installers queued are kept, and this installer's own
+    # name is added when it generated resources. One `ash.codegen` run
+    # then writes the migration for everything that is new.
+    defp name_codegen(igniter, generated?) do
+      {codegen, others} = Enum.split_with(igniter.tasks, &match?({"ash.codegen", [_ | _]}, &1))
+
+      names =
+        codegen
+        |> Enum.flat_map(fn {_task, [name | _]} -> String.split(name, "_and_") end)
+        |> Enum.reject(&(&1 in ["initialize", @codegen_name]))
+        |> Enum.uniq()
+
+      names = if generated?, do: names ++ [@codegen_name], else: names
+
+      case names do
+        [] ->
+          %{igniter | tasks: others}
+
+        names ->
+          Igniter.add_task(%{igniter | tasks: others}, "ash.codegen", [Enum.join(names, "_and_")])
+      end
+    end
+
+    defp generate_consumer_resources(igniter) do
+      Enum.reduce(@resource_keys, igniter, fn key, igniter ->
+        module = consumer_module_name(igniter, key)
+        {exists?, igniter} = Igniter.Project.Module.module_exists(igniter, module)
+
+        if exists? do
+          igniter
+        else
+          Igniter.Project.Module.create_module(
+            igniter,
+            module,
+            consumer_module_body(igniter, key)
+          )
+        end
+      end)
+    end
+
+    defp register_consumer_resources(igniter) do
+      Enum.reduce(@resource_keys, igniter, fn key, igniter ->
+        Igniter.Project.Config.configure(
+          igniter,
+          "config.exs",
+          :soot_telemetry,
+          [key],
+          consumer_module_name(igniter, key)
+        )
+      end)
+    end
+
+    # The application's own domain. Resources that name a library domain
+    # without being listed in one are invisible to everything that walks
+    # `:ash_domains`, `mix ash.codegen` first of all, so they would
+    # never get tables.
+    defp generate_domain(igniter) do
+      domain = domain_module_name(igniter)
+      {exists?, igniter} = Igniter.Project.Module.module_exists(igniter, domain)
+
+      if exists? do
+        igniter
+      else
+        resources =
+          Enum.map_join(@resource_keys, "\n", fn key ->
+            "  resource #{inspect(consumer_module_name(igniter, key))}"
+          end)
+
+        Igniter.Project.Module.create_module(igniter, domain, """
+        @moduledoc \"\"\"
+        Telemetry bookkeeping: the registered streams, their schema
+        versions, and one ingest session per device and stream.
+        Generated by `mix soot_telemetry.install`. The stream
+        declarations themselves live under `#{inspect(domain)}.*`.
+        \"\"\"
+
+        use Ash.Domain, otp_app: :#{otp_app(igniter)}
+
+        resources do
+        #{resources}
+        end
+        """)
+      end
+    end
+
     defp register_domain(igniter) do
-      app = Igniter.Project.Application.app_name(igniter)
+      domain = domain_module_name(igniter)
 
       Igniter.Project.Config.configure(
         igniter,
         "config.exs",
-        app,
+        otp_app(igniter),
         [:ash_domains],
-        [SootTelemetry.Domain],
+        [domain],
         updater: fn list ->
-          Igniter.Code.List.prepend_new_to_list(list, SootTelemetry.Domain)
+          Igniter.Code.List.prepend_new_to_list(list, domain)
         end
       )
+    end
+
+    defp otp_app(igniter), do: Igniter.Project.Application.app_name(igniter)
+
+    defp domain_module_name(igniter), do: Igniter.Project.Module.module_name(igniter, "Telemetry")
+
+    defp consumer_module_name(igniter, :schema),
+      do: Igniter.Project.Module.module_name(igniter, "TelemetrySchema")
+
+    defp consumer_module_name(igniter, :stream_row),
+      do: Igniter.Project.Module.module_name(igniter, "TelemetryStream")
+
+    defp consumer_module_name(igniter, :ingest_session),
+      do: Igniter.Project.Module.module_name(igniter, "IngestSession")
+
+    @consumer %{
+      schema: %{
+        extension: SootTelemetry.Resource.Schema,
+        table: "telemetry_schemas",
+        about: "One immutable row per version of a stream's schema.",
+        policies: """
+        bypass actor_attribute_equals(:role, :admin) do
+          authorize_if always()
+        end
+
+        policy always() do
+          access_type :strict
+          authorize_if actor_attribute_equals(:part, :registry_sync)
+        end
+        """
+      },
+      stream_row: %{
+        extension: SootTelemetry.Resource.StreamRow,
+        table: "telemetry_streams",
+        about: "One row per registered telemetry stream.",
+        policies: """
+        bypass actor_attribute_equals(:role, :admin) do
+          authorize_if always()
+        end
+
+        policy always() do
+          access_type :strict
+          authorize_if actor_attribute_equals(:part, :registry_sync)
+        end
+        """
+      },
+      ingest_session: %{
+        extension: SootTelemetry.Resource.IngestSession,
+        table: "telemetry_ingest_sessions",
+        about:
+          "One row per device and stream: the last accepted batch and the claim of an upload in flight.",
+        policies: """
+        bypass actor_attribute_equals(:role, :admin) do
+          authorize_if expr(tenant_id == ^actor(:tenant_id))
+        end
+
+        policy always() do
+          access_type :strict
+          authorize_if actor_attribute_equals(:part, :ingest_session_writer)
+        end
+        """
+      }
+    }
+
+    defp consumer_module_body(igniter, key) do
+      %{extension: extension, table: table, about: about, policies: policies} =
+        Map.fetch!(@consumer, key)
+
+      """
+      @moduledoc \"\"\"
+      #{about}
+
+      AshPostgres-backed resource generated by `mix soot_telemetry.install`;
+      this file is yours to edit. Attributes, identities and actions come
+      from the `#{inspect(extension)}` extension. Registered via
+      `config :soot_telemetry, #{key}: #{inspect(consumer_module_name(igniter, key))}`.
+      \"\"\"
+
+      use Ash.Resource,
+        otp_app: :#{otp_app(igniter)},
+        domain: #{inspect(domain_module_name(igniter))},
+        data_layer: AshPostgres.DataLayer,
+        authorizers: [Ash.Policy.Authorizer],
+        extensions: [#{inspect(extension)}]
+
+      postgres do
+        table "#{table}"
+        repo #{inspect(Igniter.Project.Module.module_name(igniter, "Repo"))}
+      end
+
+      # The same policies as the library's default resource.
+      policies do
+      #{policies}
+      end
+      """
     end
 
     defp generate_default_streams(igniter) do
@@ -386,15 +636,6 @@ if Code.ensure_loaded?(Igniter) do
       end
     end
 
-    defp create_clickhouse_migrations_dir(igniter) do
-      Igniter.create_new_file(
-        igniter,
-        "priv/migrations/clickhouse/.gitkeep",
-        "",
-        on_exists: :skip
-      )
-    end
-
     # Wires the consumer's `:soot_telemetry, :writer` to the real
     # ClickHouse writer in `config.exs`. The library default stays
     # `Writer.Noop` so soot_telemetry's own test suite can run with
@@ -443,8 +684,15 @@ if Code.ensure_loaded?(Igniter) do
         lib/<app>/telemetry/memory.ex                used/total/swap bytes
         lib/<app>/telemetry/disk.ex                  per-mount bytes + inodes
       #{example_lines}
-      `SootTelemetry.Domain` is registered in `:ash_domains`.
-      `/ingest` is mounted under the `:device_mtls` pipeline.
+      Postgres resources (yours to edit), listed in the `<App>.Telemetry`
+      domain and registered under `config :soot_telemetry`:
+
+        lib/<app>/telemetry_schema.ex                table telemetry_schemas
+        lib/<app>/telemetry_stream.ex                table telemetry_streams
+        lib/<app>/ingest_session.ex                  table telemetry_ingest_sessions
+
+      `/ingest` is mounted under the `:device_mtls` pipeline when the
+      project has a Phoenix router.
 
       `:soot_telemetry, :writer` is set to
       `SootTelemetry.Writer.ClickHouse` in `config/config.exs` —
@@ -458,6 +706,7 @@ if Code.ensure_loaded?(Igniter) do
 
       Next steps:
 
+        mix ash.setup                       # create the database, run the generated migration
         mix soot_telemetry.migrate          # create / alter the ClickHouse tables
         mix soot_telemetry.gen_migrations --out priv/migrations/clickhouse/telemetry.sql
                                             # or render the DDL to apply yourself

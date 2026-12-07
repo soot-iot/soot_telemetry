@@ -100,7 +100,10 @@ defmodule SootTelemetry.Ingest.DeviceTest do
           status: tenant_status
         })
 
-      Ash.Seed.seed!(SootCore.Device, Map.merge(%{tenant_id: tenant.id, serial: "SN-#{n}"}, attrs))
+      Ash.Seed.seed!(
+        SootCore.Device,
+        Map.merge(%{tenant_id: tenant.id, serial: "SN-#{n}"}, attrs)
+      )
     end
 
     test "the certificate is resolved to its soot_core device" do

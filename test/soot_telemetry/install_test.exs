@@ -8,7 +8,7 @@ defmodule Mix.Tasks.SootTelemetry.InstallTest do
   # the suite. Snapshot the relevant `:soot_telemetry` keys before each
   # test and restore them on exit so unrelated tests (e.g. Plug.Ingest
   # ones that should run with the Writer.Noop default) aren't poisoned.
-  @leaked_keys [:writer, :clickhouse_url, :streams]
+  @leaked_keys [:writer, :clickhouse_url, :streams, :schema, :stream_row, :ingest_session]
 
   setup do
     snapshot =
@@ -242,15 +242,89 @@ defmodule Mix.Tasks.SootTelemetry.InstallTest do
     end
   end
 
-  describe "domain registration" do
-    test "registers SootTelemetry.Domain in operator's :ash_domains" do
+  describe "Postgres resources" do
+    test "generates the three resources and a domain that lists them" do
       result =
         project_with_router()
         |> Igniter.compose_task("soot_telemetry.install", [])
 
-      diff = diff(result, only: "config/config.exs")
-      assert diff =~ "SootTelemetry.Domain"
-      assert diff =~ "ash_domains:"
+      for {file, extension, table} <- [
+            {"telemetry_schema", "SootTelemetry.Resource.Schema", "telemetry_schemas"},
+            {"telemetry_stream", "SootTelemetry.Resource.StreamRow", "telemetry_streams"},
+            {"ingest_session", "SootTelemetry.Resource.IngestSession",
+             "telemetry_ingest_sessions"}
+          ] do
+        source = diff(result, only: "lib/test/#{file}.ex")
+        assert source =~ "extensions: [#{extension}]"
+        assert source =~ "data_layer: AshPostgres.DataLayer"
+        assert source =~ "domain: Test.Telemetry"
+        assert source =~ ~s|table("#{table}")|
+        assert source =~ "repo(Test.Repo)"
+        assert source =~ "policies do"
+      end
+
+      domain = diff(result, only: "lib/test/telemetry.ex")
+      assert domain =~ "use Ash.Domain, otp_app: :test"
+      assert domain =~ "resource(Test.TelemetrySchema)"
+      assert domain =~ "resource(Test.TelemetryStream)"
+      assert domain =~ "resource(Test.IngestSession)"
+    end
+
+    test "registers the domain, the resources and the string length count" do
+      result =
+        project_with_router()
+        |> Igniter.compose_task("soot_telemetry.install", [])
+
+      config = diff(result, only: "config/config.exs")
+      assert config =~ "Test.Telemetry"
+      assert config =~ "ash_domains:"
+      refute config =~ "SootTelemetry.Domain"
+      assert config =~ "schema: Test.TelemetrySchema"
+      assert config =~ "stream_row: Test.TelemetryStream"
+      assert config =~ "ingest_session: Test.IngestSession"
+      assert config =~ "default_string_length_count: :codepoints"
+    end
+
+    test "composes soot_core.install: the device resources are there too" do
+      project_with_router()
+      |> Igniter.compose_task("soot_telemetry.install", [])
+      |> assert_creates("lib/test/device.ex")
+    end
+
+    test "queues one codegen named after the installers, never `initialize`" do
+      result =
+        project_with_router()
+        |> Igniter.add_task("ash.codegen", ["initialize"])
+        |> Igniter.compose_task("soot_telemetry.install", [])
+
+      assert [{"ash.codegen", [name]}] =
+               Enum.filter(result.tasks, &match?({"ash.codegen", _}, &1))
+
+      names = String.split(name, "_and_")
+      assert "install_soot_telemetry" in names
+      refute "initialize" in names
+    end
+
+    test "running it again queues no codegen and leaves the resources alone" do
+      result =
+        project_with_router()
+        |> Igniter.compose_task("soot_telemetry.install", [])
+        |> apply_igniter!()
+        |> Igniter.compose_task("soot_telemetry.install", [])
+
+      refute Enum.any?(result.tasks, fn
+               {"ash.codegen", [name | _]} -> name =~ "install_soot_telemetry"
+               _ -> false
+             end)
+
+      assert_unchanged(result, "lib/test/telemetry_stream.ex")
+      assert_unchanged(result, "lib/test/telemetry.ex")
+    end
+
+    test "writes no empty placeholder files" do
+      project_with_router()
+      |> Igniter.compose_task("soot_telemetry.install", [])
+      |> refute_creates("priv/migrations/clickhouse/.gitkeep")
     end
   end
 
@@ -272,14 +346,6 @@ defmodule Mix.Tasks.SootTelemetry.InstallTest do
 
       assert Enum.any?(igniter.warnings, &(&1 =~ "No Phoenix router")) or
                Enum.any?(igniter.notices, &(&1 =~ "soot_telemetry installed"))
-    end
-  end
-
-  describe "ClickHouse migrations directory" do
-    test "creates priv/migrations/clickhouse/.gitkeep" do
-      project_with_router()
-      |> Igniter.compose_task("soot_telemetry.install", [])
-      |> assert_creates("priv/migrations/clickhouse/.gitkeep")
     end
   end
 
@@ -308,7 +374,7 @@ defmodule Mix.Tasks.SootTelemetry.InstallTest do
       project_with_router()
       |> Igniter.compose_task("soot_telemetry.install", [])
       |> assert_has_patch(".formatter.exs", """
-      + |  import_deps: [:soot_telemetry]
+      + |  import_deps: [:ash_pki, :soot_core, :soot_telemetry]
       """)
     end
   end

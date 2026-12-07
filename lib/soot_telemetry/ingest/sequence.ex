@@ -46,15 +46,28 @@ defmodule SootTelemetry.Ingest.Sequence do
   A claim expires after `:claim_lease_ms` (default 60 s) so that a node
   that died between the two steps does not block the device forever. A
   batch whose node died there may or may not have reached the store; the
-  retry writes it again. That crash window is the one case in which rows
-  can be stored twice.
+  retry inserts it again. The same happens when an insert takes longer
+  than the lease. `SootTelemetry.Writer.ClickHouse` makes that second
+  insert harmless: it sends the batch with a deduplication token, and
+  ClickHouse drops an insert whose token it has seen recently (see the
+  writer's "Retried inserts"). What remains is a retry that ClickHouse
+  cannot recognise: one that arrives after the table's deduplication
+  window has moved on, one whose bytes differ from the first attempt
+  (the device appended rows or re-encoded the batch), or a table without
+  a deduplication log. Only then are rows stored twice.
 
-  The conditional update is atomic in a data layer that applies the
-  filter and the write in one statement (`UPDATE ... WHERE`, as
-  AshPostgres does). `Ash.DataLayer.Ets`, the default, checks the filter
-  and writes in two steps, so `begin/4` additionally holds a node-local
-  lock on the (device, stream) pair around its read and claim. ETS
-  tables live on one node, so that is sufficient there.
+  ## Data layers
+
+  Correctness rests on the conditional update alone: the data layer
+  must apply the filter and the write as one statement, as AshPostgres
+  does (`UPDATE ... WHERE`; a row that no longer matches updates
+  nothing and the action fails as stale). That holds across any number
+  of nodes sharing the database, and no lock is taken.
+
+  `Ash.DataLayer.Ets`, the default, checks the filter and writes in two
+  steps. For that data layer only, `begin/4` holds a node-local lock on
+  the (device, stream) pair around its read and claim. ETS tables live
+  on one node, so that is sufficient there.
   """
 
   require Logger
@@ -260,7 +273,11 @@ defmodule SootTelemetry.Ingest.Sequence do
   end
 
   defp locked(device, stream, fun) do
-    :global.trans({{__MODULE__, device.id, stream.id}, self()}, fun, [node()])
+    if Ash.DataLayer.data_layer(session_module()) == Ash.DataLayer.Ets do
+      :global.trans({{__MODULE__, device.id, stream.id}, self()}, fun, [node()])
+    else
+      fun.()
+    end
   end
 
   defp stale?(%StaleRecord{}), do: true
