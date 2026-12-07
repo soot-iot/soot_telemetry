@@ -129,6 +129,8 @@ step "mix compile --warnings-as-errors"
 mix compile --warnings-as-errors
 
 step "mix ash.setup"
+# A database left behind by an interrupted or kept run.
+mix ecto.drop --quiet >/dev/null 2>&1 || true
 mix ash.setup
 
 step "mix ash.codegen --check (nothing left to generate)"

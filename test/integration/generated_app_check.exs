@@ -364,7 +364,7 @@ defmodule Check.SlowWriter do
 
   @impl true
   def write(batch) do
-    Process.sleep(400)
+    Process.sleep(1_000)
     Check.CountingWriter.write(batch)
   end
 end
@@ -374,7 +374,18 @@ Check.CountingWriter.reset()
 body = Check.body(1..4)
 Application.put_env(:soot_telemetry, :writer, Check.SlowWriter)
 slow = Task.async(fn -> Check.upload(d6.pem, Cpu, 1..4, body, claim_lease_ms: 50) end)
-Process.sleep(150)
+
+# Wait until the first upload holds the claim, then until it has expired.
+Enum.find(1..2_000, fn _ ->
+  Process.sleep(5)
+
+  match?(
+    {:ok, [%{claim_token: token}]} when is_binary(token),
+    Ash.read(Ash.Query.filter(ingest_session, device_id == ^d6.id), actor: session_writer)
+  )
+end) || raise "the slow upload never claimed its session"
+
+Process.sleep(100)
 Application.put_env(:soot_telemetry, :writer, Check.CountingWriter)
 second = Check.upload(d6.pem, Cpu, 1..4, body)
 first = Task.await(slow, 30_000)
