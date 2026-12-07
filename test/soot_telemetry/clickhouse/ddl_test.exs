@@ -31,6 +31,58 @@ defmodule SootTelemetry.ClickHouse.DDLTest do
       refute sql =~ ~r/^    ts Nullable/m
     end
 
+    test "a plain MergeTree keeps a deduplication log" do
+      assert DDL.create_table(Vibration) =~
+               "SETTINGS non_replicated_deduplication_window = 10000;"
+
+      assert DDL.deduplication_window(Vibration) == {:ok, 10_000}
+    end
+
+    test "replicated engines deduplicate on their own; a declared window is kept" do
+      defmodule Replicated do
+        use SootTelemetry.Stream.Definition
+
+        telemetry_stream do
+          name :replicated
+          tenant_scope(:shared)
+
+          fields do
+            field :seen_at, :timestamp_s, required: true
+          end
+
+          clickhouse do
+            engine("ReplicatedMergeTree('/clickhouse/tables/{shard}/t', '{replica}')")
+            order_by([:seen_at])
+          end
+        end
+      end
+
+      defmodule OwnWindow do
+        use SootTelemetry.Stream.Definition
+
+        telemetry_stream do
+          name :own_window
+          tenant_scope(:shared)
+
+          fields do
+            field :seen_at, :timestamp_s, required: true
+          end
+
+          clickhouse do
+            engine("ReplacingMergeTree")
+            order_by([:seen_at])
+            settings(non_replicated_deduplication_window: 50)
+          end
+        end
+      end
+
+      assert DDL.deduplication_window(Replicated) == :none
+      refute DDL.create_table(Replicated) =~ "SETTINGS"
+
+      assert DDL.deduplication_window(OwnWindow) == {:ok, 50}
+      assert DDL.create_table(OwnWindow) =~ "SETTINGS non_replicated_deduplication_window = 50;"
+    end
+
     test "no PARTITION BY when not configured" do
       sql = DDL.create_table(Power)
       refute sql =~ "PARTITION BY"
@@ -69,7 +121,8 @@ defmodule SootTelemetry.ClickHouse.DDLTest do
 
       assert sql =~ "    ts Date,"
       assert sql =~ "TTL ts + INTERVAL 30 DAY"
-      assert sql =~ "SETTINGS index_granularity = 4096;"
+      assert sql =~
+               "SETTINGS index_granularity = 4096, non_replicated_deduplication_window = 10000;"
     end
 
     test "an explicit clickhouse ttl wins over retention" do

@@ -20,6 +20,12 @@ defmodule SootTelemetry.ClickHouse.Migrator do
       or `clickhouse ttl`) — `ALTER TABLE ... MODIFY TTL ...`, or
       `REMOVE TTL` when the stream no longer declares one. Rows already
       past the new TTL go at ClickHouse's next TTL merge.
+    * **a plain `MergeTree` table without a deduplication log** —
+      `ALTER TABLE ... MODIFY SETTING
+      non_replicated_deduplication_window = N`, so that the writer's
+      `insert_deduplication_token` takes effect
+      (`DDL.deduplication_window/1`). A table that already has the
+      setting, whatever its value, is left alone.
     * **nothing to do** — no statement.
 
   Because every decision is made from the live table, running it again
@@ -32,8 +38,8 @@ defmodule SootTelemetry.ClickHouse.Migrator do
   other streams are still migrated, and `migrate/2` returns `{:error,
   results}`. Resolve those by hand (ClickHouse cannot change a sorting
   key in place; a new table and a backfill is the usual way), then run
-  it again. The engine, `partition_by` and `settings` of an existing
-  table are not compared: ClickHouse rewrites them (a managed service
+  it again. The engine, `partition_by` and other `settings` of an
+  existing table are not compared: ClickHouse rewrites them (a managed service
   substitutes its own engine, expressions are stored normalised), and
   none of them can be changed in place anyway.
 
@@ -158,7 +164,23 @@ defmodule SootTelemetry.ClickHouse.Migrator do
     with :ok <- compatible(module, existing),
          {:ok, add} <- add_columns(qualified, existing, module),
          {:ok, ttl} <- ttl_statements(conn, qualified, existing, module) do
-      {:ok, add ++ ttl}
+      {:ok, add ++ ttl ++ deduplication_statements(qualified, existing, module)}
+    end
+  end
+
+  @dedup_setting "non_replicated_deduplication_window"
+
+  # Only for an engine that is still what was declared: a managed
+  # service that substituted a replicated or shared engine deduplicates
+  # without the setting.
+  defp deduplication_statements(qualified, existing, module) do
+    with {:ok, window} <- DDL.deduplication_window(module),
+         true <- String.ends_with?(existing.engine, "MergeTree"),
+         false <- String.starts_with?(existing.engine, ["Replicated", "Shared"]),
+         false <- String.contains?(existing.create_query, @dedup_setting) do
+      ["ALTER TABLE #{qualified} MODIFY SETTING #{@dedup_setting} = #{window}"]
+    else
+      _ -> []
     end
   end
 
@@ -219,7 +241,7 @@ defmodule SootTelemetry.ClickHouse.Migrator do
     with {:ok, tables} <-
            query(
              conn,
-             "SELECT sorting_key, create_table_query FROM system.tables " <>
+             "SELECT sorting_key, create_table_query, engine FROM system.tables " <>
                "WHERE #{in_database} AND name = {table:String}",
              params
            ),
@@ -234,10 +256,12 @@ defmodule SootTelemetry.ClickHouse.Migrator do
         [] ->
           {:ok, nil}
 
-        [[sorting_key, create_query]] ->
+        [[sorting_key, create_query, engine]] ->
           {:ok,
            %{
              sorting_key: sorting_key,
+             engine: engine,
+             create_query: create_query,
              ttl: table_ttl(create_query),
              columns: Enum.map(columns, fn [name, type] -> {name, type} end)
            }}

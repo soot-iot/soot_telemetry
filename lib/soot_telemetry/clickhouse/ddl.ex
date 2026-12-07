@@ -27,6 +27,19 @@ defmodule SootTelemetry.ClickHouse.DDL do
   optional dictionary string is `LowCardinality(Nullable(String))`.
 
   Engine, ORDER BY, PARTITION BY, and TTL come from the `clickhouse` block.
+
+  ## Insert deduplication
+
+  `SootTelemetry.Writer.ClickHouse` sends every batch with an
+  `insert_deduplication_token`, so that a batch inserted twice (see
+  `SootTelemetry.Ingest.Sequence`, "Atomicity") is stored once. A
+  `Replicated*MergeTree` table honours the token out of the box. A plain
+  `*MergeTree` table only does when it keeps a deduplication log, which
+  is off by default, so for those engines the statement carries
+  `SETTINGS non_replicated_deduplication_window = #{10_000}`: the
+  number of most recent inserted blocks whose tokens the table
+  remembers. Declare the setting in the stream's `clickhouse settings`
+  to choose another window (`0` turns deduplication off).
   Without an explicit `ttl`, `retention` (e.g. `[months: 12]`) becomes a
   TTL on the `ts` column: `toDateTime(ts) + INTERVAL 12 MONTH` for a
   `DateTime64` `ts`, `ts + INTERVAL …` otherwise.
@@ -66,7 +79,7 @@ defmodule SootTelemetry.ClickHouse.DDL do
     base
     |> append_partition_by(ch.partition_by)
     |> append_ttl(ttl(module))
-    |> append_settings(ch.settings)
+    |> append_settings(settings(module))
     |> Kernel.<>(";")
   end
 
@@ -173,6 +186,54 @@ defmodule SootTelemetry.ClickHouse.DDL do
   def ttl(module) do
     Info.clickhouse(module).ttl ||
       ttl_from_retention(Info.retention(module), Info.field(module, :ts))
+  end
+
+  @dedup_setting :non_replicated_deduplication_window
+  @dedup_window 10_000
+
+  @doc """
+  The table settings of a stream: the declared `clickhouse settings`,
+  plus `non_replicated_deduplication_window` for a non-replicated
+  `*MergeTree` engine that does not declare it (see the moduledoc).
+  """
+  @spec settings(module()) :: keyword()
+  def settings(module) do
+    ch = Info.clickhouse(module)
+
+    case deduplication_window(module) do
+      {:ok, window} -> Keyword.delete(ch.settings, @dedup_setting) ++ [{@dedup_setting, window}]
+      :none -> ch.settings
+    end
+  end
+
+  @doc """
+  `{:ok, blocks}` when the stream's table needs
+  `non_replicated_deduplication_window` to deduplicate inserts by token:
+  the declared value, or the default for a non-replicated `*MergeTree`
+  engine. `:none` for a replicated or shared engine (which deduplicate
+  without it) and for engines that are not MergeTrees.
+  """
+  @spec deduplication_window(module()) :: {:ok, non_neg_integer()} | :none
+  def deduplication_window(module) do
+    ch = Info.clickhouse(module)
+
+    cond do
+      Keyword.has_key?(ch.settings, @dedup_setting) ->
+        {:ok, Keyword.fetch!(ch.settings, @dedup_setting)}
+
+      plain_merge_tree?(ch.engine || "MergeTree") ->
+        {:ok, @dedup_window}
+
+      true ->
+        :none
+    end
+  end
+
+  defp plain_merge_tree?(engine) do
+    name = engine |> String.split("(", parts: 2) |> hd() |> String.trim()
+
+    String.ends_with?(name, "MergeTree") and
+      not String.starts_with?(name, ["Replicated", "Shared"])
   end
 
   # ─── helpers ───────────────────────────────────────────────────────────

@@ -192,6 +192,22 @@ defmodule SootTelemetry.ClickHouse.MigratorTest do
       assert create_query(table) == before
     end
 
+    test "gives a table created without a deduplication log one", %{table: table, opts: opts} do
+      create =
+        V1
+        |> SootTelemetry.ClickHouse.DDL.create_table(database: @database, table: table)
+        |> String.replace(~r/\nSETTINGS .*;$/s, "")
+
+      refute create =~ "non_replicated_deduplication_window"
+      Ch.query!(@admin, create)
+
+      assert {:ok, [%{action: :alter, statements: [statement]}]} = Migrator.migrate([V1], opts)
+      assert statement =~ "MODIFY SETTING non_replicated_deduplication_window = 10000"
+      assert create_query(table) =~ "non_replicated_deduplication_window = 10000"
+
+      assert {:ok, [%{action: :none}]} = Migrator.migrate([V1], opts)
+    end
+
     test "adds the columns a changed declaration needs and updates the TTL", %{
       table: table,
       opts: opts

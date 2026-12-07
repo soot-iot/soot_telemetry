@@ -198,6 +198,48 @@ defmodule SootTelemetry.Writer.ClickHouseLocalTest do
     end
   end
 
+  describe "inserting the same batch again" do
+    test "is stored once: ClickHouse drops the repeat by its deduplication token", %{
+      table: table
+    } do
+      body = ArrowBody.vibration(1..3)
+
+      assert :ok = ClickHouse.write(batch(body))
+      # A later attempt has another ingest_ts, so the data itself differs.
+      later = DateTime.add(@received_at, 61, :second)
+      assert :ok = ClickHouse.write(batch(body, received_at: later))
+      assert :ok = ClickHouse.write(batch(body, received_at: later))
+
+      assert count_rows(table) == 3
+      assert Enum.all?(fetch_rows(table), fn row -> Enum.at(row, 3) == @received_at end)
+    end
+
+    test "another range, device or body is another insert", %{table: table} do
+      assert :ok = ClickHouse.write(batch(ArrowBody.vibration(1..3)))
+
+      assert :ok =
+               ClickHouse.write(
+                 batch(ArrowBody.vibration(4..6), sequence_start: 4, sequence_end: 6)
+               )
+
+      assert :ok = ClickHouse.write(batch(ArrowBody.vibration(1..3), device_id: "device-2"))
+      assert count_rows(table) == 9
+    end
+
+    test "a table without a deduplication log stores the repeat", %{table: table} do
+      {:ok, _} =
+        Ch.query(
+          @admin,
+          "ALTER TABLE #{@database}.#{table} MODIFY SETTING non_replicated_deduplication_window = 0"
+        )
+
+      body = ArrowBody.vibration(1..3)
+      assert :ok = ClickHouse.write(batch(body))
+      assert :ok = ClickHouse.write(batch(body))
+      assert count_rows(table) == 6
+    end
+  end
+
   describe "generated DDL" do
     test "a stream using every type and flag is accepted by ClickHouse" do
       table = "soot_telemetry_all_types_" <> random_suffix()

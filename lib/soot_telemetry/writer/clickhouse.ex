@@ -50,6 +50,23 @@ defmodule SootTelemetry.Writer.ClickHouse do
   operator can point the backend at a remote ClickHouse without
   recompiling.
 
+  ## Retried inserts
+
+  Every `INSERT` carries an `insert_deduplication_token` derived from
+  the device, the stream, the sequence range and a digest of the body
+  (`deduplication_token/1`). When the same batch is inserted a second
+  time, because a node died after the insert and before the ingest
+  session recorded it, or because the insert outlived the session's
+  claim, ClickHouse drops the second insert instead of storing the rows
+  twice. This needs a table that keeps a deduplication log: a
+  `Replicated*MergeTree`, or a plain `MergeTree` with
+  `non_replicated_deduplication_window` set, which the generated DDL
+  does (`SootTelemetry.ClickHouse.DDL`). ClickHouse remembers a limited
+  number of recent inserts per table, so the protection covers retries
+  that arrive within that window. A device that retries with different
+  bytes for the same rows (re-encoded, or with rows appended) is not
+  recognised.
+
   ## Failure surface
 
   ClickHouse rejections (HTTP errors, schema mismatch, table missing,
@@ -114,7 +131,14 @@ defmodule SootTelemetry.Writer.ClickHouse do
 
     with {:ok, table} <- resolve_table(stream_name),
          {:ok, statement} <- statement(table, batch, format) do
-      case ch_module().query(pool_name(), statement, body, encode: false, command: :insert) do
+      case ch_module().query(pool_name(), statement, body,
+             encode: false,
+             command: :insert,
+             settings: [
+               insert_deduplicate: 1,
+               insert_deduplication_token: deduplication_token(batch)
+             ]
+           ) do
         {:ok, _result} ->
           :ok
 
@@ -135,6 +159,24 @@ defmodule SootTelemetry.Writer.ClickHouse do
 
         {:error, reason}
     end
+  end
+
+  @doc """
+  The `insert_deduplication_token` of a batch: the same for every
+  attempt to insert the same bytes as the same rows of the same device
+  and stream, different for anything else.
+  """
+  @spec deduplication_token(SootTelemetry.Writer.batch()) :: String.t()
+  def deduplication_token(%{body: body} = batch) do
+    identity =
+      Enum.map_join(
+        [:tenant_id, :device_id, :stream, :fingerprint, :sequence_start, :sequence_end],
+        "\n",
+        &to_string(Map.get(batch, &1))
+      )
+
+    :crypto.hash(:sha256, [identity, "\n", :crypto.hash(:sha256, body)])
+    |> Base.encode16(case: :lower)
   end
 
   defp statement(table, batch, format) do
