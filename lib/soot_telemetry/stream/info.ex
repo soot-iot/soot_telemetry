@@ -34,7 +34,7 @@ defmodule SootTelemetry.Stream.Info do
   @spec client_fields(module()) :: [Field.t()]
   def client_fields(module), do: fields(module) |> Enum.reject(& &1.server_set)
 
-  @doc "Fields the ingest endpoint will project in-memory before insert."
+  @doc "Fields the ClickHouse writer fills in at insert time."
   @spec server_fields(module()) :: [Field.t()]
   def server_fields(module), do: fields(module) |> Enum.filter(& &1.server_set)
 

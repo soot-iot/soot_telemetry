@@ -56,4 +56,26 @@ defmodule SootTelemetry.RegistryTest do
     {:ok, %{stream: stream}} = Registry.register(Vibration, clickhouse_table: "vibrations_v2")
     assert stream.clickhouse_table == "vibrations_v2"
   end
+
+  describe "paused streams" do
+    alias SootTelemetry.Test.Fixtures.AllTypes
+
+    test "a stream declared `paused true` is registered paused" do
+      {:ok, %{stream: stream}} = Registry.register(AllTypes)
+      assert stream.status == :paused
+    end
+
+    test "re-registering keeps a runtime pause and a retirement" do
+      {:ok, %{stream: stream}} = Registry.register(Vibration)
+      assert stream.status == :active
+
+      {:ok, _} = StreamRow.pause(stream, authorize?: false)
+      {:ok, %{stream: again}} = Registry.register(Vibration)
+      assert again.status == :paused
+
+      {:ok, _} = StreamRow.retire(again, authorize?: false)
+      {:ok, %{stream: retired}} = Registry.register(Vibration)
+      assert retired.status == :retired
+    end
+  end
 end

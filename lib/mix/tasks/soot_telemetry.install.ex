@@ -18,7 +18,7 @@ defmodule Mix.Tasks.SootTelemetry.Install.Docs do
     installer registers that domain in the operator's `:ash_domains`
     config rather than generating empty copies.
 
-    Stream **DSL modules** (`use SootTelemetry.Stream`) are operator-
+    Stream **DSL modules** (`use SootTelemetry.Stream.Definition`) are operator-
     owned because they encode each operator's specific schema choices.
     The installer plants three defaults that every IoT deployment
     cares about — `cpu`, `memory`, `disk` — under
@@ -158,8 +158,8 @@ if Code.ensure_loaded?(Igniter) do
         fields do
           field :ts, :timestamp_us, required: true
           field :ingest_ts, :timestamp_us, server_set: true
-          field :device_id, :string, dictionary: true
-          field :tenant_id, :string, dictionary: true, server_set: true
+          field :device_id, :string, dictionary: true, required: true
+          field :tenant_id, :string, dictionary: true, server_set: true, required: true
           field :sequence, :uint64, monotonic: true
 
           field :load_1m, :float32
@@ -196,8 +196,8 @@ if Code.ensure_loaded?(Igniter) do
         fields do
           field :ts, :timestamp_us, required: true
           field :ingest_ts, :timestamp_us, server_set: true
-          field :device_id, :string, dictionary: true
-          field :tenant_id, :string, dictionary: true, server_set: true
+          field :device_id, :string, dictionary: true, required: true
+          field :tenant_id, :string, dictionary: true, server_set: true, required: true
           field :sequence, :uint64, monotonic: true
 
           field :total_bytes, :uint64
@@ -234,8 +234,8 @@ if Code.ensure_loaded?(Igniter) do
         fields do
           field :ts, :timestamp_us, required: true
           field :ingest_ts, :timestamp_us, server_set: true
-          field :device_id, :string, dictionary: true
-          field :tenant_id, :string, dictionary: true, server_set: true
+          field :device_id, :string, dictionary: true, required: true
+          field :tenant_id, :string, dictionary: true, server_set: true, required: true
           field :sequence, :uint64, monotonic: true
 
           field :mount_point, :string, dictionary: true, required: true
@@ -278,8 +278,8 @@ if Code.ensure_loaded?(Igniter) do
         fields do
           field :ts, :timestamp_us, required: true
           field :ingest_ts, :timestamp_us, server_set: true
-          field :device_id, :string, dictionary: true
-          field :tenant_id, :string, dictionary: true, server_set: true
+          field :device_id, :string, dictionary: true, required: true
+          field :tenant_id, :string, dictionary: true, server_set: true, required: true
           field :sequence, :uint64, monotonic: true
 
           field :celsius, :float32, required: true
@@ -353,7 +353,7 @@ if Code.ensure_loaded?(Igniter) do
     # ClickHouse writer in `config.exs`. The library default stays
     # `Writer.Noop` so soot_telemetry's own test suite can run with
     # zero infra; consumer projects always boot against ClickHouse,
-    # which is mandatory in the soot stack (see CLAUDE.md / SPEC-2 §5.1).
+    # which is mandatory in the soot stack.
     defp configure_writer(igniter) do
       Igniter.Project.Config.configure(
         igniter,
@@ -432,7 +432,7 @@ else
     def run(_argv) do
       Mix.shell().error("""
       The task `soot_telemetry.install` requires igniter. Add
-      `{:igniter, "~> 0.6"}` to your project deps and try again, or
+      `{:igniter, "~> 0.9"}` to your project deps and try again, or
       invoke via:
 
           mix igniter.install soot_telemetry

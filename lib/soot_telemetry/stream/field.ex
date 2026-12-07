@@ -2,13 +2,23 @@ defmodule SootTelemetry.Stream.Field do
   @moduledoc """
   One column in a telemetry stream.
 
-  `type` is the Arrow logical type. `required: true` becomes a
-  `NOT NULL` column in ClickHouse. `dictionary: true` hints
-  `LowCardinality(<base type>)` and tells the wire encoder to dictionary-
-  encode the column. `server_set: true` columns are rejected if the device
-  attempts to fill them; the ingest plug projects them in-memory before
-  insert. `monotonic: true` flags a column the sequence-replay protector
-  treats as a per-(device, stream) high-water value (typically `:sequence`).
+    * `type` — the Arrow logical type.
+    * `required: true` — a non-nullable column in ClickHouse; otherwise
+      the column is `Nullable`.
+    * `dictionary: true` — a `LowCardinality` column in ClickHouse, and
+      a hint to the device to dictionary-encode it. Strings and
+      binaries only.
+    * `server_set: true` — the device does not send the column; the
+      ClickHouse writer fills it in the `INSERT` (see
+      `SootTelemetry.ClickHouse.Insert`). A value a device sends for it
+      anyway is ignored, not rejected. Supported on `:tenant_id` (from
+      the client certificate) and `:ingest_ts` (the time the batch was
+      received).
+    * `monotonic: true` — marks the column that carries the
+      per-(device, stream) sequence number. It is part of the
+      descriptor so devices know which column to fill, but the server
+      never reads it: replay protection works on the `x-sequence-start`
+      / `x-sequence-end` request headers.
   """
 
   defstruct [

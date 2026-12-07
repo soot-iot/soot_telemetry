@@ -9,6 +9,11 @@ defmodule SootTelemetry.Registry do
   schema row, advances the version counter, and updates the stream's
   `current_schema_id`.
 
+  A stream declared with `paused true` is paused on registration.
+  Other stream-row columns (`clickhouse_table`, `retention`,
+  `partitioning`) are written when the row is first created and are
+  not refreshed by later registrations.
+
   Resource modules are resolved through `SootTelemetry.schema/0` and
   `SootTelemetry.stream_row/0` so consumer overrides registered via
   app config (`config :soot_telemetry, schema: MyApp.Schema`, etc.) are
@@ -31,7 +36,8 @@ defmodule SootTelemetry.Registry do
     descriptor = Fingerprint.descriptor(module)
 
     with {:ok, schema} <- ensure_schema(name, fingerprint, descriptor),
-         {:ok, stream} <- upsert_stream(module, name, schema, opts) do
+         {:ok, stream} <- upsert_stream(module, name, schema, opts),
+         {:ok, stream} <- apply_paused(module, stream) do
       {:ok, %{schema: schema, stream: stream}}
     end
   end
@@ -104,6 +110,19 @@ defmodule SootTelemetry.Registry do
         )
     end
   end
+
+  # `paused true` in the DSL pauses an active stream. The reverse is
+  # deliberately not applied: a stream an operator paused at runtime
+  # must not come back just because the node restarted.
+  defp apply_paused(module, %{status: :active} = stream) do
+    if Info.paused?(module) do
+      SootTelemetry.stream_row().pause(stream, actor: registry_sync())
+    else
+      {:ok, stream}
+    end
+  end
+
+  defp apply_paused(_module, stream), do: {:ok, stream}
 
   defp registry_sync, do: SootTelemetry.Actors.system(:registry_sync)
 

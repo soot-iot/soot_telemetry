@@ -110,4 +110,157 @@ defmodule SootTelemetry.StreamDslTest do
       end
     end
   end
+
+  describe "ValidateStream" do
+    defp verifier_message(name, body) do
+      module = Module.concat(SootTelemetry.Test.DslRejected, name)
+
+      error =
+        assert_raise Spark.Error.DslError, fn ->
+          Code.compile_string("""
+          defmodule #{inspect(module)} do
+            use SootTelemetry.Stream.Definition
+
+            telemetry_stream do
+              #{body}
+            end
+          end
+          """)
+        end
+
+      Exception.message(error)
+    end
+
+    test "server_set on a column the writer cannot fill" do
+      message =
+        verifier_message(ServerSetOther, """
+        name :server_set_other
+        fields do
+          field :ts, :timestamp_us, required: true
+          field :region, :string, server_set: true
+        end
+        clickhouse do
+          order_by [:ts]
+        end
+        """)
+
+      assert message =~ "only supported on :tenant_id and :ingest_ts"
+    end
+
+    test "server_set tenant_id with the wrong type" do
+      message =
+        verifier_message(ServerSetType, """
+        name :server_set_type
+        fields do
+          field :ts, :timestamp_us, required: true
+          field :tenant_id, :uint64, server_set: true
+        end
+        """)
+
+      assert message =~ "server_set field :tenant_id must have type :string"
+    end
+
+    test "a stream with only server_set fields" do
+      message =
+        verifier_message(OnlyServer, """
+        name :only_server
+        fields do
+          field :ingest_ts, :timestamp_us, server_set: true
+        end
+        """)
+
+      assert message =~ "at least one field that is not `server_set: true`"
+    end
+
+    test "dictionary on a numeric column" do
+      message =
+        verifier_message(DictNumeric, """
+        name :dict_numeric
+        fields do
+          field :code, :int32, dictionary: true
+        end
+        """)
+
+      assert message =~ "`dictionary: true` is only supported on :string and :binary"
+    end
+
+    test "two monotonic fields" do
+      message =
+        verifier_message(TwoMonotonic, """
+        name :two_monotonic
+        fields do
+          field :a, :uint64, monotonic: true
+          field :b, :uint64, monotonic: true
+        end
+        """)
+
+      assert message =~ "only one field may be `monotonic: true`"
+    end
+
+    test "a duplicated field name" do
+      message =
+        verifier_message(Duplicate, """
+        name :duplicate
+        fields do
+          field :a, :uint64
+          field :a, :float32
+        end
+        """)
+
+      assert message =~ "field :a is declared more than once"
+    end
+
+    test "order_by naming an undeclared or nullable column" do
+      undeclared =
+        verifier_message(OrderUndeclared, """
+        name :order_undeclared
+        fields do
+          field :ts, :timestamp_us, required: true
+        end
+        clickhouse do
+          order_by [:device_id, :ts]
+        end
+        """)
+
+      assert undeclared =~ "order_by column :device_id is not a declared field"
+
+      nullable =
+        verifier_message(OrderNullable, """
+        name :order_nullable
+        fields do
+          field :ts, :timestamp_us, required: true
+          field :device_id, :string, dictionary: true
+        end
+        clickhouse do
+          order_by [:device_id, :ts]
+        end
+        """)
+
+      assert nullable =~ "order_by column :device_id must be declared `required: true`"
+    end
+
+    test "retention that cannot be turned into a TTL" do
+      two_units =
+        verifier_message(RetentionUnits, """
+        name :retention_units
+        retention months: 1, days: 2
+        fields do
+          field :ts, :timestamp_us, required: true
+        end
+        """)
+
+      assert two_units =~ "retention must be a single"
+
+      no_ts =
+        verifier_message(RetentionNoTs, """
+        name :retention_no_ts
+        retention months: 1
+        fields do
+          field :seen_at, :timestamp_us, required: true
+        end
+        """)
+
+      assert no_ts =~ "declare a :ts timestamp field"
+    end
+  end
 end

@@ -5,7 +5,7 @@ defmodule SootTelemetry.Stream do
   ## Surface
 
       defmodule MyApp.Telemetry.Vibration do
-        use SootTelemetry.Stream
+        use SootTelemetry.Stream.Definition
 
         telemetry_stream do
           name :vibration
@@ -15,8 +15,8 @@ defmodule SootTelemetry.Stream do
           fields do
             field :ts, :timestamp_us, required: true
             field :ingest_ts, :timestamp_us, server_set: true
-            field :device_id, :string, dictionary: true
-            field :tenant_id, :string, dictionary: true, server_set: true
+            field :device_id, :string, dictionary: true, required: true
+            field :tenant_id, :string, dictionary: true, server_set: true, required: true
             field :axis_x, :float32
             field :axis_y, :float32
             field :axis_z, :float32
@@ -47,17 +47,20 @@ defmodule SootTelemetry.Stream do
       dictionary: [
         type: :boolean,
         default: false,
-        doc: "Hints `LowCardinality` in ClickHouse and dictionary encoding on the wire."
+        doc:
+          "Renders the column as `LowCardinality` in ClickHouse and tells the device to dictionary-encode it. Only for `:string` / `:binary`."
       ],
       server_set: [
         type: :boolean,
         default: false,
-        doc: "Filled by the ingest endpoint; rejected if the device sends it."
+        doc:
+          "Filled by the server at insert time; a value the device sends for it is ignored. Supported on `:tenant_id` and `:ingest_ts` only."
       ],
       monotonic: [
         type: :boolean,
         default: false,
-        doc: "Per-(device, stream) high-water value used for replay protection."
+        doc:
+          "Marks the column carrying the per-(device, stream) sequence number. Descriptive only: replay protection uses the `x-sequence-*` request headers, not the column."
       ]
     ]
   }
@@ -100,10 +103,13 @@ defmodule SootTelemetry.Stream do
       paused: [
         type: :boolean,
         default: false,
-        doc: "When true, the ingest endpoint refuses new batches."
+        doc:
+          "When true, `SootTelemetry.Registry.register/2` pauses the stream so the ingest endpoint answers 423. Setting it back to false does not resume a paused stream; call the `resume` action."
       ]
     ]
   }
 
-  use Spark.Dsl.Extension, sections: [@telemetry_stream]
+  use Spark.Dsl.Extension,
+    sections: [@telemetry_stream],
+    transformers: [SootTelemetry.Stream.Transformers.ValidateStream]
 end

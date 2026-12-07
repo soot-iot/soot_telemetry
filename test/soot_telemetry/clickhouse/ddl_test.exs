@@ -12,7 +12,7 @@ defmodule SootTelemetry.ClickHouse.DDLTest do
       assert sql =~ "ENGINE = MergeTree"
       assert sql =~ "ORDER BY (tenant_id, device_id, ts)"
       assert sql =~ "PARTITION BY toYYYYMM(ts)"
-      assert sql =~ "TTL ts + INTERVAL 12 MONTH"
+      assert sql =~ "TTL toDateTime(ts) + INTERVAL 12 MONTH"
     end
 
     test "type mapping covers Arrow logical types correctly" do
@@ -20,7 +20,7 @@ defmodule SootTelemetry.ClickHouse.DDLTest do
 
       assert sql =~ "ts DateTime64(6, 'UTC')"
       assert sql =~ "axis_x Nullable(Float32)"
-      assert sql =~ "device_id Nullable(LowCardinality(String))"
+      assert sql =~ "device_id LowCardinality(String)"
       assert sql =~ "sequence Nullable(UInt64)"
     end
 
@@ -48,6 +48,51 @@ defmodule SootTelemetry.ClickHouse.DDLTest do
     test "table option overrides the default name" do
       sql = DDL.create_table(Vibration, table: "vibrations_v2")
       assert sql =~ "CREATE TABLE IF NOT EXISTS vibrations_v2"
+    end
+  end
+
+  describe "create_table/2 — every type" do
+    alias SootTelemetry.Test.Fixtures.AllTypes
+
+    test "nullability goes inside LowCardinality" do
+      sql = DDL.create_table(AllTypes)
+
+      assert sql =~ "    site LowCardinality(Nullable(String)),"
+      assert sql =~ "    kind LowCardinality(String),"
+      assert sql =~ "    blob_dict LowCardinality(Nullable(String)),"
+      refute sql =~ "Nullable(LowCardinality"
+    end
+
+    test "a Date / DateTime ts is used in the TTL as is, settings are rendered" do
+      sql = DDL.create_table(AllTypes)
+
+      assert sql =~ "    ts Date,"
+      assert sql =~ "TTL ts + INTERVAL 30 DAY"
+      assert sql =~ "SETTINGS index_granularity = 4096;"
+    end
+
+    test "an explicit clickhouse ttl wins over retention" do
+      defmodule ExplicitTtl do
+        use SootTelemetry.Stream.Definition
+
+        telemetry_stream do
+          name :explicit_ttl
+          retention(years: 2)
+
+          fields do
+            field :seen_at, :timestamp_s, required: true
+          end
+
+          clickhouse do
+            order_by([:seen_at])
+            ttl("seen_at + INTERVAL 1 WEEK")
+          end
+        end
+      end
+
+      sql = DDL.create_table(ExplicitTtl)
+      assert sql =~ "TTL seen_at + INTERVAL 1 WEEK"
+      refute sql =~ "YEAR"
     end
   end
 

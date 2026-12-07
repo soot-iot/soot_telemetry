@@ -15,18 +15,21 @@ defmodule SootTelemetry.ClickHouse.DDL do
       :float32      → Float32
       :float64      → Float64
       :bool         → UInt8
-      :string       → String  (or LowCardinality(String) when dictionary: true)
+      :string       → String
       :binary       → String
       :timestamp_us → DateTime64(6, 'UTC')
       :timestamp_ms → DateTime64(3, 'UTC')
       :timestamp_s  → DateTime
       :date32       → Date
 
-  `required: false` columns wrap the inner type in `Nullable(_)`.
+  `required: false` columns wrap the type in `Nullable(_)`;
+  `dictionary: true` wraps the result in `LowCardinality(_)`, so an
+  optional dictionary string is `LowCardinality(Nullable(String))`.
 
-  Engine, ORDER BY, PARTITION BY, and TTL come from the `clickhouse` block;
-  retention falls back to a TTL clause derived from the `retention`
-  keyword (e.g. `[months: 12]`).
+  Engine, ORDER BY, PARTITION BY, and TTL come from the `clickhouse` block.
+  Without an explicit `ttl`, `retention` (e.g. `[months: 12]`) becomes a
+  TTL on the `ts` column: `toDateTime(ts) + INTERVAL 12 MONTH` for a
+  `DateTime64` `ts`, `ts + INTERVAL …` otherwise.
   """
 
   alias SootTelemetry.Stream.{Field, Info}
@@ -61,7 +64,7 @@ defmodule SootTelemetry.ClickHouse.DDL do
 
     base
     |> append_partition_by(ch.partition_by)
-    |> append_ttl(ch.ttl || ttl_from_retention(Info.retention(module)))
+    |> append_ttl(ch.ttl || ttl_from_retention(Info.retention(module), Info.field(module, :ts)))
     |> append_settings(ch.settings)
     |> Kernel.<>(";")
   end
@@ -123,11 +126,21 @@ defmodule SootTelemetry.ClickHouse.DDL do
     "telemetry_" <> Atom.to_string(Info.name(module))
   end
 
+  @doc """
+  The ClickHouse column type for an Arrow logical type and its flags.
+
+  Nullability goes inside `LowCardinality`: ClickHouse accepts
+  `LowCardinality(Nullable(String))` and rejects the reverse nesting.
+  """
+  @spec column_type(Field.type(), boolean(), boolean()) :: String.t()
+  def column_type(type, required?, dictionary?) do
+    base = clickhouse_type(type)
+    typed = if required?, do: base, else: "Nullable(#{base})"
+    if dictionary?, do: "LowCardinality(#{typed})", else: typed
+  end
+
   defp render_column(%Field{} = f) do
-    base = clickhouse_type(f.type)
-    typed = if f.dictionary, do: "LowCardinality(#{base})", else: base
-    typed = if f.required, do: typed, else: "Nullable(#{typed})"
-    Atom.to_string(f.name) <> " " <> typed
+    Atom.to_string(f.name) <> " " <> column_type(f.type, f.required, f.dictionary)
   end
 
   defp render_column(%{name: name, type: type, required: req?, dictionary: dict?}),
@@ -168,12 +181,20 @@ defmodule SootTelemetry.ClickHouse.DDL do
   defp format_setting(v) when is_binary(v), do: ~s('#{v}')
   defp format_setting(v), do: to_string(v)
 
-  defp ttl_from_retention([]), do: nil
+  # ClickHouse only accepts Date / DateTime TTL expressions, so a
+  # DateTime64 `ts` is narrowed first. The stream verifier guarantees a
+  # single-unit retention and a `ts` column whenever this is reached
+  # with a non-empty retention.
+  defp ttl_from_retention([{unit, n}], %Field{type: type}) do
+    column = if type in [:timestamp_us, :timestamp_ms], do: "toDateTime(ts)", else: "ts"
+    "#{column} + INTERVAL #{n} #{interval_unit(unit)}"
+  end
 
-  defp ttl_from_retention([{:days, n}]), do: "ts + INTERVAL #{n} DAY"
-  defp ttl_from_retention([{:months, n}]), do: "ts + INTERVAL #{n} MONTH"
-  defp ttl_from_retention([{:years, n}]), do: "ts + INTERVAL #{n} YEAR"
-  defp ttl_from_retention(retention) when is_list(retention), do: nil
+  defp ttl_from_retention(_retention, _ts), do: nil
+
+  defp interval_unit(:days), do: "DAY"
+  defp interval_unit(:months), do: "MONTH"
+  defp interval_unit(:years), do: "YEAR"
 
   defp normalize_name(%Field{name: n}), do: to_string(n)
   defp normalize_name(%{name: n}), do: to_string(n)
