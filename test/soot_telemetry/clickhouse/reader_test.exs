@@ -219,6 +219,190 @@ defmodule SootTelemetry.ClickHouse.ReaderTest do
     end
   end
 
+  describe "series" do
+    @from ~U[2026-04-27 12:00:00Z]
+    @until ~U[2026-04-27 13:00:00Z]
+
+    defp series_opts(extra \\ []),
+      do: Keyword.merge([actor: admin(), columns: ["axis_x"], from: @from, until: @until], extra)
+
+    test "who may read: the same decision as every other read" do
+      assert {:error, :actor_required} = Reader.series(:vibration, columns: ["axis_x"])
+
+      assert {:error, :forbidden} =
+               Reader.series(:vibration, series_opts(actor: %{role: :viewer, tenant_id: @tenant}))
+
+      assert {:error, :forbidden} = Reader.series(:vibration, series_opts(actor: Actors.admin()))
+      refute_received {:ch_query, _, _, _, _}
+    end
+
+    test "statements: tenant restriction, range and bucket as parameters, devices ranked first" do
+      Process.put(:reader_ch_response, fn statement ->
+        if IO.iodata_to_binary(statement) =~ "ORDER BY n DESC",
+          do: {:ok, %{rows: [[@device, 3]]}},
+          else: {:ok, %{rows: [[1_777_291_200, @device, 3, 2.0, 1.0, 3.0, 3]]}}
+      end)
+
+      assert {:ok, result} = Reader.series(:vibration, series_opts())
+
+      ranking = last_query()
+      buckets = last_query()
+
+      range =
+        "WHERE `tenant_id` = {tenant_id:String} AND `ts` >= toDateTime({from:UInt32}, 'UTC') " <>
+          "AND `ts` < toDateTime({until:UInt32}, 'UTC')"
+
+      assert ranking.statement ==
+               "SELECT `device_id`, count() AS n FROM `telemetry_vibration` #{range} " <>
+                 "GROUP BY `device_id` ORDER BY n DESC, `device_id` ASC LIMIT {limit:UInt32}"
+
+      assert buckets.statement ==
+               "SELECT intDiv(toUnixTimestamp(toDateTime(`ts`, 'UTC')), {bucket:UInt32}) * {bucket:UInt32} AS b, " <>
+                 "`device_id` AS d, count(), avg(`axis_x`), min(`axis_x`), max(`axis_x`), count(`axis_x`) " <>
+                 "FROM `telemetry_vibration` #{range} AND `device_id` IN {devices:Array(String)} " <>
+                 "GROUP BY b, `device_id` ORDER BY b ASC"
+
+      assert buckets.params == %{
+               "tenant_id" => @tenant,
+               "from" => 1_777_291_200,
+               "until" => 1_777_294_800,
+               "bucket" => 15,
+               "devices" => [@device]
+             }
+
+      assert %{from: @from, until: @until, bucket: 15, time_column: "ts", other_devices: 0} =
+               result
+
+      assert result.columns == [%{name: "axis_x", type: :float32}]
+
+      assert result.series == [
+               %{
+                 device_id: @device,
+                 rows: 3,
+                 points: [
+                   %{
+                     at: @from,
+                     values: %{"axis_x" => %{avg: 2.0, min: 1.0, max: 3.0, count: 3}}
+                   }
+                 ]
+               }
+             ]
+    end
+
+    test "one device, and all rows as one series" do
+      assert {:ok, %{series: []}} = Reader.series(:vibration, series_opts(device_id: @device))
+      assert last_query().params["device_id"] == @device
+
+      assert {:ok, %{series: [%{device_id: nil, rows: 0, points: []}]}} =
+               Reader.series(:vibration, series_opts(group: :none))
+
+      query = last_query()
+      assert query.statement =~ "'' AS d"
+      assert query.statement =~ "GROUP BY b ORDER BY b ASC"
+      refute query.statement =~ "IN {devices"
+      refute_received {:ch_query, _, _, _, _}
+    end
+
+    test "a shared stream without tenant or device columns is one series" do
+      assert {:ok, %{series: [%{device_id: nil}]}} =
+               Reader.series(:ambient_a, series_opts(columns: ["temperature"]))
+
+      query = last_query()
+      assert query.statement =~ "FROM `telemetry_ambient_a` WHERE `ts` >= toDateTime("
+      refute Map.has_key?(query.params, "tenant_id")
+    end
+
+    test "the bucket follows the range and stays under the bucket limit" do
+      for {seconds, bucket} <- [
+            {3_600, 15},
+            {6 * 3_600, 120},
+            {86_400, 300},
+            {7 * 86_400, 3_600},
+            {365 * 86_400, 86_400}
+          ] do
+        from = DateTime.add(@until, -seconds, :second)
+
+        assert {:ok, %{bucket: ^bucket}} =
+                 Reader.series(:vibration, series_opts(from: from, group: :none))
+      end
+
+      assert {:error, :too_many_buckets} =
+               Reader.series(
+                 :vibration,
+                 series_opts(from: DateTime.add(@until, -3 * 365 * 86_400, :second))
+               )
+
+      assert {:ok, %{bucket: 60, from: ~U[2026-04-27 12:00:00Z], until: ~U[2026-04-27 12:31:00Z]}} =
+               Reader.series(
+                 :vibration,
+                 series_opts(
+                   bucket: 60,
+                   from: ~U[2026-04-27 12:00:20Z],
+                   until: ~U[2026-04-27 12:30:10Z]
+                 )
+               )
+
+      assert {:error, :too_many_buckets} = Reader.series(:vibration, series_opts(bucket: 1))
+    end
+
+    test "columns must be numeric columns of the schema" do
+      assert {:error, :no_columns} = Reader.series(:vibration, series_opts(columns: []))
+
+      assert {:error, {:unknown_column, "nope`; DROP"}} =
+               Reader.series(:vibration, series_opts(columns: ["nope`; DROP"]))
+
+      assert {:error, {:not_numeric, "device_id"}} =
+               Reader.series(:vibration, series_opts(columns: ["device_id"]))
+
+      assert {:error, :too_many_columns} =
+               Reader.series(:vibration, series_opts(columns: Enum.map(1..9, &"c#{&1}")))
+
+      refute_received {:ch_query, _, _, _, _}
+    end
+
+    test "a range that ends before it starts, or is not a time" do
+      assert {:error, :invalid_range} =
+               Reader.series(:vibration, series_opts(from: @until, until: @from))
+
+      assert {:error, :invalid_range} = Reader.series(:vibration, series_opts(from: "yesterday"))
+      assert {:error, :invalid_range} = Reader.series(:vibration, series_opts(bucket: 0))
+    end
+
+    test "the number of series is limited; the rest are counted" do
+      devices = for n <- 1..30, do: ["device-#{n}", 100 - n]
+
+      Process.put(:reader_ch_response, fn statement ->
+        if IO.iodata_to_binary(statement) =~ "ORDER BY n DESC",
+          do: {:ok, %{rows: devices}},
+          else: {:ok, %{rows: []}}
+      end)
+
+      assert {:ok, %{series: series, other_devices: 22}} =
+               Reader.series(:vibration, series_opts())
+
+      assert length(series) == 8
+      assert hd(series) == %{device_id: "device-1", rows: 99, points: []}
+
+      assert {:ok, %{series: series, other_devices: 10}} =
+               Reader.series(:vibration, series_opts(max_series: 500))
+
+      assert length(series) == 20
+    end
+
+    test "numeric_columns/1 leaves out ids and sequence numbers" do
+      {:ok, scope} = Reader.authorize(:vibration, admin())
+      assert Enum.map(Reader.numeric_columns(scope), & &1.name) == ~w(axis_x axis_y axis_z)
+
+      assert Enum.map(Reader.numeric_columns(scope.columns), & &1.name) ==
+               ~w(axis_x axis_y axis_z sequence)
+    end
+
+    test "ClickHouse failing is an error tuple" do
+      Process.put(:reader_ch_response, {:error, %RuntimeError{message: "Code: 60."}})
+      assert {:error, {:clickhouse, "Code: 60."}} = Reader.series(:vibration, series_opts())
+    end
+  end
+
   describe "failures" do
     test "an unknown stream" do
       assert {:error, :unknown_stream} = Reader.latest(:nope, actor: admin())

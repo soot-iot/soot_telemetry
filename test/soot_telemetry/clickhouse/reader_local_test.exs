@@ -172,6 +172,139 @@ defmodule SootTelemetry.ClickHouse.ReaderLocalTest do
     assert message =~ "UNKNOWN_TABLE" or message =~ "does not exist"
   end
 
+  describe "series" do
+    @range [from: ~U[2026-04-27 12:00:00Z], until: ~U[2026-04-27 12:01:00Z]]
+
+    test "buckets of the actor's tenant, per device, with avg, min, max and count" do
+      assert {:ok, result} =
+               Reader.series(
+                 :vibration,
+                 [actor: Actors.admin(@tenant_a), columns: ["axis_x", "axis_z"], bucket: 2] ++
+                   @range
+               )
+
+      assert %{bucket: 2, other_devices: 0, time_column: "ts"} = result
+
+      assert [%{device_id: @device_1, rows: 3} = one, %{device_id: @device_2, rows: 2} = two] =
+               result.series
+
+      # rows at 12:00:01, :02 and :03 with axis_x 1.0, 2.0, 3.0; axis_z is NULL throughout
+      assert one.points == [
+               %{
+                 at: ~U[2026-04-27 12:00:00Z],
+                 values: %{"axis_x" => %{avg: 1.0, min: 1.0, max: 1.0, count: 1}}
+               },
+               %{
+                 at: ~U[2026-04-27 12:00:02Z],
+                 values: %{"axis_x" => %{avg: 2.5, min: 2.0, max: 3.0, count: 2}}
+               }
+             ]
+
+      assert two.points == [
+               %{
+                 at: ~U[2026-04-27 12:00:10Z],
+                 values: %{"axis_x" => %{avg: 11.0, min: 11.0, max: 11.0, count: 1}}
+               },
+               %{
+                 at: ~U[2026-04-27 12:00:12Z],
+                 values: %{"axis_x" => %{avg: 12.0, min: 12.0, max: 12.0, count: 1}}
+               }
+             ]
+    end
+
+    test "the same numbers as ClickHouse gives when asked directly", %{table: table} do
+      {:ok, %{rows: [[avg, min, max, count]]}} =
+        Ch.query(
+          @admin,
+          "SELECT avg(axis_x), min(axis_x), max(axis_x), count() FROM #{@database}.#{table} " <>
+            "WHERE tenant_id = {t:String} AND ts >= '2026-04-27 12:00:00' AND ts < '2026-04-27 12:01:00'",
+          %{"t" => @tenant_a}
+        )
+
+      assert {:ok, %{series: [%{device_id: nil, rows: ^count, points: [point]}]}} =
+               Reader.series(
+                 :vibration,
+                 [actor: Actors.admin(@tenant_a), columns: ["axis_x"], bucket: 60, group: :none] ++
+                   @range
+               )
+
+      assert point == %{
+               at: ~U[2026-04-27 12:00:00Z],
+               values: %{"axis_x" => %{avg: avg, min: min, max: max, count: count}}
+             }
+    end
+
+    test "range bounds: from is inclusive, until exclusive" do
+      assert {:ok, %{series: [%{device_id: @device_1, rows: 2}]}} =
+               Reader.series(:vibration,
+                 actor: Actors.admin(@tenant_a),
+                 columns: ["axis_x"],
+                 bucket: 1,
+                 from: ~U[2026-04-27 12:00:02Z],
+                 until: ~U[2026-04-27 12:00:11Z]
+               )
+    end
+
+    test "one device, the series limit, and another tenant" do
+      actor = Actors.admin(@tenant_a)
+
+      assert {:ok, %{series: [%{device_id: @device_2, rows: 2}], other_devices: 0}} =
+               Reader.series(
+                 :vibration,
+                 [actor: actor, columns: ["axis_x"], device_id: @device_2] ++ @range
+               )
+
+      assert {:ok, %{series: [%{device_id: @device_1}], other_devices: 1}} =
+               Reader.series(
+                 :vibration,
+                 [actor: actor, columns: ["axis_x"], max_series: 1] ++ @range
+               )
+
+      # tenant B's device asked for by tenant A's admin: nothing
+      assert {:ok, %{series: [], other_devices: 0}} =
+               Reader.series(
+                 :vibration,
+                 [actor: actor, columns: ["axis_x"], device_id: @device_3] ++ @range
+               )
+
+      assert {:ok, %{series: [%{device_id: @device_3, rows: 4}]}} =
+               Reader.series(
+                 :vibration,
+                 [actor: Actors.admin(@tenant_b), columns: ["axis_x"]] ++ @range
+               )
+    end
+
+    test "an integer column, and a range without rows" do
+      actor = Actors.admin(@tenant_a)
+
+      assert {:ok, %{series: [%{points: [%{values: %{"sequence" => sequence}}]} | _]}} =
+               Reader.series(
+                 :vibration,
+                 [actor: actor, columns: ["sequence"], bucket: 60] ++ @range
+               )
+
+      assert sequence == %{avg: 2.0, min: 1, max: 3, count: 3}
+
+      assert {:ok, %{series: [], other_devices: 0}} =
+               Reader.series(:vibration,
+                 actor: actor,
+                 columns: ["axis_x"],
+                 from: ~U[2026-04-28 00:00:00Z],
+                 until: ~U[2026-04-28 01:00:00Z]
+               )
+    end
+
+    test "an unreachable table is an error tuple", %{table: table} do
+      {:ok, _} = Ch.query(@admin, "DROP TABLE #{@database}.#{table}")
+
+      assert {:error, {:clickhouse, _}} =
+               Reader.series(
+                 :vibration,
+                 [actor: Actors.admin(@tenant_a), columns: ["axis_x"]] ++ @range
+               )
+    end
+  end
+
   test "an unreachable server is an error tuple" do
     stop_supervised!(ClickHouse)
 

@@ -7,6 +7,14 @@ the project adheres to semantic versioning.
 ## [Unreleased]
 
 ### Added
+- `SootTelemetry.ClickHouse.Reader.series/2`: numeric columns of a
+  stream over a time range, aggregated in ClickHouse into time buckets
+  (average, minimum, maximum and count per bucket and column), one
+  series per device for the devices with the most rows, one device, or
+  all rows. It goes through `authorize/2` like the other reads, so it is
+  restricted to the actor's tenant; the range and bucket width are query
+  parameters; at most 500 buckets, 8 columns and 20 series per call.
+  `numeric_columns/1` lists the columns that can be charted.
 - `SootTelemetry.ClickHouse.Reader`: `latest/2`, `summary/2` and
   `snapshot/2` read a registered stream's latest rows, row count and
   newest row time from ClickHouse as an actor. `authorize/2` is the one

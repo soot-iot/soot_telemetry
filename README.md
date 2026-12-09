@@ -333,8 +333,9 @@ FORMAT ArrowStream
 
 `SootTelemetry.ClickHouse.Reader` reads a registered stream's rows for
 an operator page or a console check: the latest rows, the row count and
-the time of the newest row. It is not a query layer (no aggregation,
-time windows or pagination).
+the time of the newest row, and numeric columns over a time range as
+one value per time bucket, for a chart. It is not a query layer (no
+free-form filters or pagination, and one fixed aggregation).
 
 ```elixir
 actor = %{role: :admin, tenant_id: tenant_id}
@@ -354,6 +355,35 @@ Rows are maps keyed by column name, newest first (by `ts`, else the
 first timestamp field, else `ingest_ts`). `:limit` defaults to 50 and
 is capped at 1000.
 
+```elixir
+{:ok, %{bucket: 300, series: series, other_devices: 0}} =
+  SootTelemetry.ClickHouse.Reader.series(:vibration,
+    actor: actor,
+    columns: ["axis_x", "axis_y"],
+    from: ~U[2026-04-27 00:00:00Z],
+    until: ~U[2026-04-28 00:00:00Z]
+  )
+
+# series: [%{device_id: "…", rows: 1440,
+#            points: [%{at: ~U[2026-04-27 00:00:00Z],
+#                       values: %{"axis_x" => %{avg: 0.4, min: 0.1, max: 0.9, count: 5}}}, …]}, …]
+```
+
+`series/2` aggregates in ClickHouse: per time bucket and column the
+average, minimum and maximum of the non-`NULL` values and their number.
+The bucket width follows the range (the smallest of 1 s, 2 s, 5 s, ...,
+1 d that gives at most 300 buckets: 15 s for an hour, 5 min for a day,
+1 h for a week) or is given with `:bucket`; a range may not have more
+than 500 buckets. Buckets are aligned to the Unix epoch in UTC and the
+range is widened to whole buckets. A bucket without rows is absent, so
+a gap in the data is a gap in `points`. By default there is one series
+per device, for the 8 devices (`:max_series`, at most 20) with the most
+rows in the range, and `other_devices` counts the rest; `device_id:`
+gives that device's series and `group: :none` one series over all rows.
+`:columns` takes up to 8 integer or float columns of the schema;
+`Reader.numeric_columns/1` lists the candidates of an `authorize/2`
+scope.
+
 Authorization is decided in one function, `Reader.authorize/2`, which
 every read goes through:
 
@@ -367,8 +397,8 @@ every read goes through:
   whole by whoever may read the stream row.
 
 Table and column names come from the stream row and the schema
-descriptor and are quoted as identifiers; the tenant id, device id and
-limit are ClickHouse query parameters. Queries run on the writer's
+descriptor and are quoted as identifiers; the tenant id, device id,
+limit, time range and bucket width are ClickHouse query parameters. Queries run on the writer's
 connection pool. An unreachable ClickHouse, a missing table or a pool
 that is not running is `{:error, {:clickhouse, message}}`.
 
