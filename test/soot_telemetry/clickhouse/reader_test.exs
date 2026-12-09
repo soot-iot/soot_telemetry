@@ -401,6 +401,16 @@ defmodule SootTelemetry.ClickHouse.ReaderTest do
       Process.put(:reader_ch_response, {:error, %RuntimeError{message: "Code: 60."}})
       assert {:error, {:clickhouse, "Code: 60."}} = Reader.series(:vibration, series_opts())
     end
+
+    test "rows of another shape than the statements ask for are an error tuple" do
+      Process.put(:reader_ch_response, {:ok, %{rows: [["one column"]]}})
+
+      assert {:error, {:clickhouse, "unexpected result: " <> _}} =
+               Reader.series(:vibration, series_opts())
+
+      assert {:error, {:clickhouse, "unexpected result: " <> _}} =
+               Reader.series(:vibration, series_opts(group: :none))
+    end
   end
 
   describe "failures" do

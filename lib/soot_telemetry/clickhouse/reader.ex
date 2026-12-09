@@ -545,10 +545,17 @@ defmodule SootTelemetry.ClickHouse.Reader do
       "SELECT `device_id`, count() AS n FROM #{quote_table(scope.table)}#{where} " <>
         "GROUP BY `device_id` ORDER BY n DESC, `device_id` ASC LIMIT {limit:UInt32}"
 
-    with {:ok, result} <- query(statement, Map.put(params, "limit", @ranked_devices), opts) do
-      {kept, rest} = Enum.split(result.rows, max_series(opts))
-      {:ok, Enum.map(kept, fn [id, rows] -> {id, rows} end), length(rest)}
+    with {:ok, result} <- query(statement, Map.put(params, "limit", @ranked_devices), opts),
+         {:ok, devices} <- device_counts(result.rows) do
+      {kept, rest} = Enum.split(devices, max_series(opts))
+      {:ok, kept, length(rest)}
     end
+  end
+
+  defp device_counts(rows) do
+    if Enum.all?(rows, &match?([id, count] when is_binary(id) and is_integer(count), &1)),
+      do: {:ok, Enum.map(rows, fn [id, count] -> {id, count} end)},
+      else: {:error, {:clickhouse, "unexpected result: " <> inspect(Enum.take(rows, 3))}}
   end
 
   defp max_series(opts) do
@@ -581,8 +588,12 @@ defmodule SootTelemetry.ClickHouse.Reader do
         "#{device} AS d, count(), #{aggregates} FROM #{quote_table(scope.table)}#{where} " <>
         "GROUP BY #{group} ORDER BY b ASC"
 
+    width = 3 + 4 * length(columns)
+
     with {:ok, result} <- query(statement, Map.put(params, "bucket", bucket), opts) do
-      {:ok, result.rows}
+      if Enum.all?(result.rows, &match?([b | _] when is_integer(b) and length(&1) == width, &1)),
+        do: {:ok, result.rows},
+        else: {:error, {:clickhouse, "unexpected result: " <> inspect(Enum.take(result.rows, 1))}}
     end
   end
 
