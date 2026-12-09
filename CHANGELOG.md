@@ -18,6 +18,11 @@ the project adheres to semantic versioning.
 - Policy tests for an admin pausing and resuming a stream.
 
 ### Fixed
+- A batch inserted twice (same deduplication token) was stored once but
+  still passed to every materialized view on the table a second time,
+  so a `soot_segments` rollup counted it twice.
+  `SootTelemetry.Writer.ClickHouse` now inserts with
+  `deduplicate_blocks_in_dependent_materialized_views = 1`.
 - `mix soot_telemetry.install` run again after a generated resource was
   deleted generates it again, and queued a second
   `ash.codegen install_soot_telemetry`: two migrations of one name,

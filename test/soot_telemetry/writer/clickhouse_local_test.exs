@@ -212,6 +212,41 @@ defmodule SootTelemetry.Writer.ClickHouseLocalTest do
       assert Enum.all?(fetch_rows(table), fn row -> Enum.at(row, 3) == @received_at end)
     end
 
+    test "a materialized view over the table rolls the batch up once", %{table: table} do
+      target = "#{@database}.#{table}_rollup"
+
+      {:ok, _} =
+        Ch.query(
+          @admin,
+          "CREATE TABLE #{target} (device_id String, samples AggregateFunction(count)) " <>
+            "ENGINE = AggregatingMergeTree ORDER BY device_id " <>
+            "SETTINGS non_replicated_deduplication_window = 100"
+        )
+
+      {:ok, _} =
+        Ch.query(
+          @admin,
+          "CREATE MATERIALIZED VIEW #{target}_mv TO #{target} AS " <>
+            "SELECT toString(device_id) AS device_id, countState() AS samples " <>
+            "FROM #{@database}.#{table} GROUP BY device_id"
+        )
+
+      on_exit(fn ->
+        Ch.query(@admin, "DROP VIEW IF EXISTS #{target}_mv")
+        Ch.query(@admin, "DROP TABLE IF EXISTS #{target}")
+      end)
+
+      body = ArrowBody.vibration(1..3)
+      assert :ok = ClickHouse.write(batch(body))
+      later = DateTime.add(@received_at, 61, :second)
+      assert :ok = ClickHouse.write(batch(body, received_at: later))
+
+      assert count_rows(table) == 3
+
+      assert {:ok, %{rows: [[3]]}} =
+               Ch.query(@admin, "SELECT countMerge(samples) FROM #{target}")
+    end
+
     test "another range, device or body is another insert", %{table: table} do
       assert :ok = ClickHouse.write(batch(ArrowBody.vibration(1..3)))
 

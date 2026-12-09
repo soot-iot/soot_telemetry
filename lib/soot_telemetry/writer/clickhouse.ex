@@ -67,6 +67,14 @@ defmodule SootTelemetry.Writer.ClickHouse do
   bytes for the same rows (re-encoded, or with rows appended) is not
   recognised.
 
+  The insert also sets `deduplicate_blocks_in_dependent_materialized_views`.
+  Without it a plain `MergeTree` table drops the repeated batch and
+  still passes it to every materialized view that reads from the table,
+  so a rollup (a `soot_segments` segment) would count the batch twice.
+  With it the view's target table checks the token as well, provided it
+  keeps a deduplication log of its own (`soot_segments` creates its
+  tables with `non_replicated_deduplication_window`).
+
   ## Failure surface
 
   ClickHouse rejections (HTTP errors, schema mismatch, table missing,
@@ -136,7 +144,8 @@ defmodule SootTelemetry.Writer.ClickHouse do
              command: :insert,
              settings: [
                insert_deduplicate: 1,
-               insert_deduplication_token: deduplication_token(batch)
+               insert_deduplication_token: deduplication_token(batch),
+               deduplicate_blocks_in_dependent_materialized_views: 1
              ]
            ) do
         {:ok, _result} ->
