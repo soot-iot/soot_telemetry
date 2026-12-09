@@ -243,6 +243,23 @@ defmodule SootTelemetry.ClickHouse.ReaderTest do
       assert {:error, {:clickhouse, _}} = Reader.snapshot(:vibration, actor: admin())
     end
 
+    test "a pool without a connection: what happened, without the pool-tuning advice" do
+      Process.put(
+        :reader_ch_response,
+        {:error,
+         %DBConnection.ConnectionError{
+           message:
+             "connection not available and request was dropped from queue after 843ms. " <>
+               "This means requests are coming in and your connection pool cannot serve them fast enough."
+         }}
+      )
+
+      assert {:error,
+              {:clickhouse,
+               "no connection to ClickHouse: connection not available and request was " <>
+                 "dropped from queue after 843ms"}} = Reader.latest(:vibration, actor: admin())
+    end
+
     test "the pool is not running" do
       Application.delete_env(:soot_telemetry, :ch_module)
 
