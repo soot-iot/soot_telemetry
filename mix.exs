@@ -76,7 +76,7 @@ defmodule SootTelemetry.MixProject do
 
   defp deps do
     [
-      {:ash, "~> 3.39"},
+      {:ash, "~> 3.40"},
       {:spark, "~> 2.7"},
       {:ash_pki, github: "soot-iot/ash_pki", branch: "main"},
       {:soot_core, github: "soot-iot/soot_core", branch: "main"},

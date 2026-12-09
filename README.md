@@ -466,7 +466,7 @@ mix test          # everything that needs no infrastructure
 
 docker run -d --rm --name soot-telemetry-ch -p 127.0.0.1:18123:8123 \
   -e CLICKHOUSE_DB=default_test -e CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT=1 \
-  clickhouse/clickhouse-server:25.4-alpine
+  clickhouse/clickhouse-server:26.11-alpine
 SOOT_TELEMETRY_TEST_CLICKHOUSE_URL=http://127.0.0.1:18123 mix test
 ```
 

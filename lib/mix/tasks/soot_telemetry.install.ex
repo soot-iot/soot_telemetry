@@ -97,7 +97,7 @@ if Code.ensure_loaded?(Igniter) do
         only: nil,
         # Honoured by `mix igniter.install soot_telemetry` only; see
         # `compose_soot_core/1` for a direct `mix soot_telemetry.install`.
-        installs: [{:ash_postgres, "~> 2.6"}],
+        installs: [{:ash_postgres, "~> 2.16"}],
         composes: ["soot_core.install"],
         schema: [example: :boolean, yes: :boolean],
         defaults: [example: false, yes: false],
