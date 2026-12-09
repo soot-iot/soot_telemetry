@@ -443,7 +443,8 @@ defmodule SootTelemetry.ClickHouse.ReaderTest do
         {:error,
          %DBConnection.ConnectionError{
            message:
-             "connection not available and request was dropped from queue after 843ms. " <>
+             "[Elixir.SootTelemetry.Supervisor] connection not available and request was " <>
+               "dropped from queue after 843ms. " <>
                "This means requests are coming in and your connection pool cannot serve them fast enough."
          }}
       )

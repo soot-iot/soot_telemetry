@@ -694,10 +694,15 @@ defmodule SootTelemetry.ClickHouse.Reader do
       {:error, {:clickhouse, "query exited: " <> inspect(reason)}}
   end
 
-  # DBConnection appends a paragraph of pool-tuning advice; the first
-  # sentence says what happened.
+  # DBConnection puts the pool's supervisor in front (`[Elixir.Some.Sup] `)
+  # and appends a paragraph of pool-tuning advice; the first sentence
+  # says what happened.
   defp message(%DBConnection.ConnectionError{message: message}) do
-    "no connection to ClickHouse: " <> (message |> String.split(~r/\.\s/, parts: 2) |> hd())
+    "no connection to ClickHouse: " <>
+      (message
+       |> String.replace(~r/^\[[^\]]*\]\s*/, "")
+       |> String.split(~r/\.\s/, parts: 2)
+       |> hd())
   end
 
   defp message(%{__exception__: true} = error), do: Exception.message(error)
