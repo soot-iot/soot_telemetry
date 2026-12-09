@@ -6,6 +6,17 @@ the project adheres to semantic versioning.
 
 ## [Unreleased]
 
+### Added
+- `SootTelemetry.ClickHouse.Reader`: `latest/2`, `summary/2` and
+  `snapshot/2` read a registered stream's latest rows, row count and
+  newest row time from ClickHouse as an actor. `authorize/2` is the one
+  place that decides what the actor may read: the stream row and schema
+  are read through their Ash policies, and a stream with a `tenant_id`
+  column is restricted to the actor's tenant. Identifiers come from the
+  stream row and schema descriptor; values are query parameters.
+  ClickHouse failures come back as `{:error, {:clickhouse, message}}`.
+- Policy tests for an admin pausing and resuming a stream.
+
 ### Fixed
 - `mix soot_telemetry.install` run again after a generated resource was
   deleted generates it again, and queued a second

@@ -50,6 +50,23 @@ defmodule SootTelemetry.PoliciesTest do
     end
   end
 
+  describe "SootTelemetry.StreamRow pause / resume" do
+    test "an admin can pause and resume a stream", %{stream: stream} do
+      assert {:ok, %{status: :paused} = paused} = StreamRow.pause(stream, actor: Actors.admin())
+      assert {:ok, %{status: :active}} = StreamRow.resume(paused, actor: Actors.admin())
+    end
+
+    test "an actor without the admin role can do neither", %{stream: stream} do
+      for actor <- [nil, %{role: :viewer}, Actors.system(:ingest_session_writer)] do
+        assert {:error, %Ash.Error.Forbidden{}} = StreamRow.pause(stream, actor: actor)
+        assert {:error, %Ash.Error.Forbidden{}} = StreamRow.resume(stream, actor: actor)
+      end
+
+      assert {:ok, %{status: :active}} =
+               StreamRow.get_by_name(:vibration, actor: Actors.system(:registry_sync))
+    end
+  end
+
   describe "SootTelemetry.Schema" do
     test ":registry_sync can read", %{schema: schema} do
       assert {:ok, ^schema} = Ash.get(Schema, schema.id, actor: Actors.system(:registry_sync))

@@ -329,6 +329,49 @@ FROM input('`ts` DateTime64(6, \'UTC\'), `axis_x` Nullable(Float32), …')
 FORMAT ArrowStream
 ```
 
+## Reading rows back
+
+`SootTelemetry.ClickHouse.Reader` reads a registered stream's rows for
+an operator page or a console check: the latest rows, the row count and
+the time of the newest row. It is not a query layer (no aggregation,
+time windows or pagination).
+
+```elixir
+actor = %{role: :admin, tenant_id: tenant_id}
+
+{:ok, %{columns: columns, rows: rows}} =
+  SootTelemetry.ClickHouse.Reader.latest(:vibration, actor: actor, limit: 50)
+
+{:ok, %{count: count, newest: newest}} =
+  SootTelemetry.ClickHouse.Reader.summary(:vibration, actor: actor, device_id: device_id)
+
+# both at once
+{:ok, %{columns: _, rows: _, count: _, newest: _}} =
+  SootTelemetry.ClickHouse.Reader.snapshot(:vibration, actor: actor)
+```
+
+Rows are maps keyed by column name, newest first (by `ts`, else the
+first timestamp field, else `ingest_ts`). `:limit` defaults to 50 and
+is capped at 1000.
+
+Authorization is decided in one function, `Reader.authorize/2`, which
+every read goes through:
+
+* the stream row and its schema are read through Ash as the actor, so
+  the resource policies decide who may see a stream (by default an
+  actor with `role: :admin`); anyone else gets `{:error, :forbidden}`;
+* a stream with a `tenant_id` column (every `tenant_scope :per_tenant`
+  stream) is only read with `tenant_id = <the actor's tenant_id>`; an
+  actor without a `tenant_id` gets `{:error, :forbidden}`;
+* a `tenant_scope :shared` stream without a `tenant_id` column is read
+  whole by whoever may read the stream row.
+
+Table and column names come from the stream row and the schema
+descriptor and are quoted as identifiers; the tenant id, device id and
+limit are ClickHouse query parameters. Queries run on the writer's
+connection pool. An unreachable ClickHouse, a missing table or a pool
+that is not running is `{:error, {:clickhouse, message}}`.
+
 ## Rate limiting
 
 Token-bucket, ETS-backed. Two bucket kinds:
