@@ -202,6 +202,64 @@ defmodule SootTelemetry.Plug.IngestTest do
              ).status == 204
     end
 
+    test "a device quarantined and released again uploads again", ctx do
+      on_exit(fn ->
+        for table <- [SootCore.Device, SootCore.Tenant], :ets.whereis(table) != :undefined do
+          :ets.delete_all_objects(table)
+        end
+      end)
+
+      tenant = Ash.Seed.seed!(SootCore.Tenant, %{slug: "acme", name: "Acme", status: :active})
+      certificate_id = Ash.UUID.generate()
+
+      enrolled =
+        Ash.Seed.seed!(SootCore.Device, %{
+          tenant_id: tenant.id,
+          serial: "SN-ENROLLED",
+          state: :operational,
+          operational_certificate_id: certificate_id
+        })
+
+      # No assigned device: the plug resolves the certificate to the
+      # `SootCore.Device` row itself, as behind `AshPki.Plug.MTLS`.
+      upload = fn range ->
+        actor = %AshPki.Plug.MTLS.Actor{
+          certificate_id: certificate_id,
+          issuer_id: nil,
+          subject_dn: "/O=#{tenant.id}/CN=#{enrolled.id}",
+          serial: "1",
+          fingerprint: "deadbeef",
+          san: [],
+          pem: "",
+          raw_cert: nil
+        }
+
+        conn(:post, "/vibration", ArrowBody.vibration(range))
+        |> assign(:ash_pki_actor, actor)
+        |> then(
+          &Enum.reduce(headers(ctx.schema, range), &1, fn {k, v}, c ->
+            put_req_header(c, k, v)
+          end)
+        )
+        |> Ingest.call(Ingest.init([]))
+      end
+
+      admin = SootCore.Actors.admin(tenant.id)
+
+      assert upload.(1..3).status == 204
+
+      {:ok, quarantined} = SootCore.Device.quarantine(enrolled, actor: admin)
+      refused = upload.(4..6)
+      assert refused.status == 403
+      assert %{"error" => "device_not_operational", "state" => "quarantined"} = error(refused)
+
+      assert {:ok, %{state: :operational}} =
+               SootCore.Device.unquarantine(quarantined, actor: admin)
+
+      assert upload.(4..6).status == 204
+      assert written_sequences() == [[1, 2, 3], [4, 5, 6]]
+    end
+
     test "the device's identity, not the certificate's, keys the session", ctx do
       # The same device after a certificate renewal is still the same
       # `id`; its high-water mark carries over.
